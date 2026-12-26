@@ -78,12 +78,11 @@ RestartKO is a robust Golang service that monitors internet connectivity by ping
 - 🌐 **Cluster Coordination** - Run multiple instances with distributed locking to prevent conflicts
 - ⚡ **Power Loss Detection** - Handle unexpected power outages gracefully with grace periods
 - 💾 **Persistent State** - Maintain state, statistics, and history across restarts
-- 🔐 **Multiple Router Types** - Support for HTTP, SSH, and Telnet routers
+- 🔐 **Multiple Router Types** - Support for HTTP and SSH routers
 - 🛡️ **CSRF Token Support** - Handles routers with CSRF protection (Technicolor, OpenWrt/LuCI, etc.)
 - 🗄️ **DNS Caching** - Reduce DNS load, fallback on failure, DDNS IP change detection
 - 📊 **Status Monitoring** - Check service status, statistics, and restart history
 - 🧪 **Testing Tools** - Test ping and router connectivity before deployment
-- 📈 **Statistics Tracking** - Per-site uptime, latency (min/avg/max), failure counts
 - 🔒 **Distributed Locking** - Prevent multiple nodes from restarting simultaneously
 - ⏱️ **Cooldown & Retries** - Configurable cooldown periods and maximum retry limits
 - 🎯 **Smart Verification** - Multi-site verification to reduce false positives
@@ -93,6 +92,8 @@ RestartKO is a robust Golang service that monitors internet connectivity by ping
 ## Quick Start
 
 ### Installation
+
+Building RestartKO requires Go 1.26.0 or later. The installer targets Linux with systemd.
 
 ```bash
 # Clone or copy the service to your machine
@@ -106,8 +107,12 @@ go build -o restartko
 
 # Or use the install script
 chmod +x install.sh
-./install.sh
+sudo ./install.sh
 ```
+
+For a fresh systemd install, edit `/opt/restartko/config.json` before starting the service. Run `sudo ./install.sh` again from the updated source tree to upgrade. The installer builds in a temporary directory and checks the installed configuration before stopping the service. It preserves configuration and history, leaves stopped services stopped, and tries to restore the previous binary and unit if startup fails.
+
+For a manual run, set `state_file_path` to a file in a writable directory, such as `./state.json`. The sample uses the systemd directory and enables raw sockets.
 
 ### Configuration
 
@@ -122,7 +127,8 @@ nano my-config.json
 
 For **Technicolor routers** (with CSRF):
 ```bash
-cp config.technicolor.json my-config.json
+cp config.json my-config.json
+# Use the router block from the Technicolor example below
 nano my-config.json
 ```
 
@@ -186,9 +192,12 @@ For **generic HTTP routers**:
 # Normal operation
 ./restartko -config config.json
 
-# Test ping connectivity
-./restartko -test-ping <address>
-# Example: ./restartko -test-ping google.com
+# Validate offline. Standard output reports the effective use_raw_sockets value.
+./restartko -check-config -config config.json
+
+# Test four unprivileged pings, or use the configured count, timeout and socket mode
+./restartko -test-ping 1.1.1.1
+./restartko -test-ping 1.1.1.1 -config config.json
 
 # Test router configuration (dry-run)
 ./restartko -test-router -config config.json
@@ -217,8 +226,10 @@ For **generic HTTP routers**:
 
 - `ping_interval_seconds` - Time between ping checks (default: 30)
 - `ping_count` - Number of pings per check (default: 3)
-- `ping_timeout_seconds` - Timeout for each ping (default: 10)
-- `verification_site_count` - Number of sites to check for verification (default: 3)
+- `ping_timeout_seconds` - Reply window after the final packet in each batch (default 10 seconds). Packets are sent one second apart.
+- `verification_site_count` - Number of other sites to check after a failed ping, in descending priority order (default: 3)
+
+A site is reachable when packet loss is below 50%. A local socket error makes a check inconclusive. A successful primary check within the last monitoring interval also blocks a restart, even if the primary falls outside the verification sample.
 
 ### Restart Settings
 
@@ -236,9 +247,9 @@ For **generic HTTP routers**:
 - `restart_cooldown_minutes` - Minimum time between restart attempts (default: 15)
 - `restart_grace_period_seconds` - Wait time before restart to allow router self-recovery (default: 60)
 - `restart_wait_seconds` - Wait time after restart before verification (default: 180)
-- `restart_max_retries` - Maximum consecutive restart attempts (default: 3)
-- `restart_retry_delay_minutes` - Delay between retry attempts (default: 10)
-- `post_restart_ping_count` - Number of pings for verification (default: 5)
+- `restart_max_retries` - Maximum consecutive failed or unverified attempts per node, including the first attempt (default 3)
+- `restart_retry_delay_minutes` - Delay after a failed attempt (default: 10). Both this delay and the cooldown must expire before retrying.
+- `post_restart_ping_count` - Number of pings per site after a restart. The default is 3 and the sample configuration uses 5.
 
 ### Cluster Settings
 
@@ -283,7 +294,7 @@ Enable cluster mode to run multiple instances with coordination:
 
 Benefits:
 - Reduces DNS lookup overhead
-- Fallback to cached IP if DNS fails
+- Keeps the last resolved IP for each configured host in memory if a refresh fails. An expired entry triggers a new lookup on the next check.
 - Detects DDNS IP changes
 - Pre-resolves hostnames on startup
 
@@ -327,7 +338,7 @@ Benefits:
 - `log_successful_pings` - Log successful ping results (default: `true`)
 
 **Log levels:**
-- `debug` - All messages including internal operations, HTML parsing, cookie details
+- `debug` - Detailed diagnostics for connectivity checks, HTTP requests and HTML parsing
 - `info` - Normal operations, successful pings, warnings, errors
 - `warn` - Warnings and errors only
 - `error` - Errors only
@@ -362,13 +373,9 @@ This will suppress the constant "✓ Site - latency: X ms" messages while still 
 - `power_loss_grace_period_minutes` - Time window to consider restart as normal (default: 5)
 - `power_loss_restart_delay_minutes` - Extra delay after power loss (default: 2)
 
-**How it works:**
-1. When RestartKO starts, it checks if the last shutdown was clean
-2. If not (e.g., power loss), it waits `power_loss_grace_period_minutes` before taking action
-3. **If router uptime check is enabled**: Checks router's System Uptime to detect recent power outages
-4. After a power loss is detected, it applies `power_loss_restart_delay_minutes` before restarting
-5. Re-verifies connectivity after the delay - if restored, skips the restart
-6. This prevents unnecessary restarts when the ISP or router is still recovering from power loss
+At startup RestartKO compares the service start time with the more recent of the previous shutdown and last successful save. If that gap reaches `power_loss_grace_period_minutes`, it checks router uptime when enabled. Uptime at or below the gap suggests a reboot, so monitoring waits for `power_loss_restart_delay_minutes`. Missing or unreadable uptime skips this delay.
+
+During an outage, router uptime below ten minutes triggers the same delay followed by another connectivity check. A recovered site cancels the restart.
 
 ### Router Uptime Check (Power Outage Detection)
 
@@ -386,8 +393,10 @@ This will suppress the constant "✓ Site - latency: X ms" messages while still 
 - `uptime_check_url` - URL to fetch router uptime from (e.g., status/info page)
 - `uptime_pattern` - Optional: Custom pattern to extract uptime (auto-detects if empty)
   - **HTML attribute mode**: Simple string like `"atg_system_uptime"` → Matches `data-i18n="atg_system_uptime"`
-  - **Regex mode**: Pattern with special chars like `"uptime.*?(\\d+ days)"` → Extracts via regex
+  - **Regex mode** uses the first capture group, for example `"uptime.*?(\\d+ days)"`
   - **Empty string**: Uses automatic detection with multiple fallback strategies
+
+If a configured pattern fails to match, RestartKO reports uptime as unavailable. Clear the pattern to enable automatic detection.
 
 **Benefits:**
 - **Accurate power outage detection**: Checks router's actual uptime instead of relying only on service uptime
@@ -458,7 +467,7 @@ This targets the specific `data-i18n` attribute for more reliable parsing than g
 - Regional: `9.9.9.9` (Quad9 Europe)
 - Global: `1.1.1.1` (Cloudflare), `8.8.8.8` (Google)
 
-See `config.serbia.json` for production-ready Serbia configuration.
+Test each address from your network before adding it to `config.json`.
 
 ---
 
@@ -511,8 +520,6 @@ Use DNS servers from **different providers** to avoid single point of failure.
 **Global (Fallback):**
 - Cloudflare: `1.1.1.1`, `1.0.0.1` (Belgrade node)
 - Google: `8.8.8.8`, `8.8.4.4` (Regional presence)
-
-**Optimal Configuration:** See `config.serbia.json`
 
 #### United States 🇺🇸
 
@@ -667,7 +674,7 @@ RestartKO supports various router types:
 - ✅ **Generic HTTP** - Most consumer routers with web interface
 - ✅ **CSRF-Protected** - Technicolor, OpenWrt/LuCI, and others with CSRF tokens
 - ✅ **SSH** - OpenWrt, MikroTik, Ubiquiti, and enterprise routers
-- ✅ **Telnet** - Older routers (framework in place)
+- **Telnet** is unavailable. Use SSH or HTTP.
 
 ---
 
@@ -721,8 +728,6 @@ Technicolor routers (common with ISPs like Telstra, Optus, etc.) use CSRF tokens
   }
 }
 ```
-
-**See `config.technicolor.json` for a ready-to-use template.**
 
 #### How It Works
 
@@ -871,7 +876,7 @@ Technicolor routers (common with ISPs like Telstra, Optus, etc.) use CSRF tokens
 
 For enhanced security, you can verify the router's SSH host key by providing its public key file:
 
-1. Get the host public key:
+1. Get the host public key and verify its fingerprint against a trusted copy before use.
    ```bash
    ssh-keyscan -t rsa 192.168.1.1 > router_hostkey.pub
    ```
@@ -966,6 +971,8 @@ Use browser developer tools:
 
 RestartKO supports routers that use CSRF (Cross-Site Request Forgery) tokens for security. Many modern routers (like Technicolor, OpenWrt/LuCI, etc.) use CSRF tokens to protect administrative actions.
 
+For GET restarts, use separate URLs for the restart action, login, token retrieval and uptime checks. HTTP redirects must stay on the same origin or upgrade from HTTP to HTTPS on the same host using standard ports. RestartKO rejects redirects that would replay a restart or send a restart request back to login.
+
 ### How RestartKO Handles CSRF
 
 When `csrf_enabled` is set to `true`, RestartKO:
@@ -994,7 +1001,7 @@ When `csrf_enabled` is set to `true`, RestartKO:
 | Field | Description | Default | Example |
 |-------|-------------|---------|---------|
 | `csrf_enabled` | Enable CSRF token handling | `false` | `true` |
-| `csrf_token_url` | URL to fetch token from | (uses `restart_url`) | `http://192.168.0.1/restart.html` |
+| `csrf_token_url` | Token page. GET restarts require a separate URL. | Uses `restart_url` for POST | `http://192.168.0.1/restart.html` |
 | `csrf_token_field` | Form field name for the token | `"csrftoken"` | `"csrftoken"`, `"token"` |
 | `csrf_token_input_name` | HTML input name to extract token from | `"csrftoken"` | `"csrftoken"`, `"token"` |
 | `csrf_token_pattern` | Custom regex pattern (advanced) | `""` | `name="token" value="([^"]+)"` |
@@ -1117,7 +1124,6 @@ Expected output:
 Testing HTTP login...
 ✅ Login test PASSED!
 
-Note: CSRF token would be fetched during actual restart
 Router configuration appears to be correct.
 ```
 
@@ -1131,7 +1137,7 @@ Cluster mode allows multiple RestartKO instances to run simultaneously while ens
 
 - **Redundancy**: If one node fails, others continue monitoring
 - **Network Diversity**: Monitor from different network locations
-- **High Availability**: No single point of failure
+- **Quorum** protects against competing restarts during a network split. A two-node cluster requires both nodes for automatic restarts. A three-node cluster can operate with two healthy nodes.
 
 ### How It Works
 
@@ -1172,9 +1178,8 @@ Cluster mode allows multiple RestartKO instances to run simultaneously while ens
 ```json
 {
   "cluster_enabled": true,
-  "node_id": "monitoring-node-1",
+  "node_id": "node-1",
   "cluster_nodes": [
-    "http://192.168.1.10:8080",
     "http://192.168.1.11:8080",
     "http://192.168.1.12:8080"
   ],
@@ -1198,23 +1203,13 @@ This prevents all nodes from pinging simultaneously and provides better load dis
 
 ### Lock Mechanism
 
-1. **Lock Acquisition**:
-   - Node detects connectivity failure
-   - Node checks cooldown and retry limits
-   - Node requests lock from ALL healthy nodes
-   - If all nodes grant lock → proceed
-   - If any node denies → abort
-
-2. **Lock Timeout**:
-   - Locks expire after `cluster_lock_timeout_seconds`
-   - Prevents deadlock if node crashes
-
-3. **Lock Release**:
-   - Explicit release after restart completes
-   - Automatic release on timeout
-   - Release on service shutdown
+1. **Acquire.** A node must collect votes from a majority of the configured membership, including itself. It skips peers that remain unhealthy after rechecking. A denial, duplicate voter or uncertain reply from a contacted peer aborts the attempt.
+2. **Renew.** Each vote is saved with a unique lease ID. The owner renews the lease during delays and verification. Losing authority blocks any pending command. Peers expire a lease after `cluster_lock_timeout_seconds` without renewal.
+3. **Release.** After a restart, the owner reports the remaining cooldown to its voters. Nodes remember that deadline across service restarts. A failed acquisition releases its votes without starting a cooldown.
 
 ### API Endpoints
+
+**Upgrade all nodes together** for the lease protocol. Give each node a unique ID and configure the same membership on every node, excluding the local node from its own `cluster_nodes`. Only expose the cluster API on a trusted network. It does not authenticate callers.
 
 When cluster mode is enabled:
 
@@ -1239,7 +1234,7 @@ When power is lost and restored:
 
 ### Solution
 
-RestartKO detects power losses by analyzing the time gap between last shutdown and current startup.
+RestartKO measures downtime from the latest shutdown or successful state save to the current startup.
 
 ```
 Last Shutdown: 2025-11-07 10:00:00
@@ -1247,7 +1242,7 @@ Current Start: 2025-11-07 10:02:30
 Gap: 2.5 minutes
 
 If gap < grace_period (5 min) → Normal restart
-If gap > grace_period → Power loss suspected
+If gap >= grace_period → Check router uptime if enabled
 ```
 
 ### Configuration
@@ -1266,7 +1261,7 @@ Power loss detection uses multiple signals to avoid false positives:
 1. **Quick restart check**: Service downtime < 5 min → **Skip detection** (assumed clean restart)
 2. **Router uptime check** (if enabled):
    - Router uptime > service downtime → **No power loss** (just service restart)
-   - Router uptime < service downtime → **Power loss detected** (router rebooted)
+   - Router uptime ≤ service downtime → **Power loss suspected** (router rebooted)
 3. **Fallback** (if uptime check disabled/failed): **Skip detection** to avoid false positives
 
 When **actual power loss** is detected:
@@ -1292,9 +1287,11 @@ This gives the router time to fully boot before monitoring begins.
 
 RestartKO maintains persistent state across restarts for:
 - Restart history and statistics
-- Site uptime and latency metrics
+- Current site status and time of the last check
 - Power loss detection
 - Cooldown enforcement
+
+Before contacting the router for a restart, RestartKO writes a pending attempt to disk. If the write fails it skips the command. Cancellation before dispatch restores the previous retry budget. A crash with a pending attempt counts as one unverified failure on startup, since the router may have received the command. A pending retry resumes only if the affected sites still match the configuration.
 
 ### State File Structure
 
@@ -1304,14 +1301,13 @@ RestartKO maintains persistent state across restarts for:
   "last_shutdown_time": "2025-11-07T11:50:00Z",
   "total_restarts": 5,
   "consecutive_restart_fails": 0,
-  "restart_history": [...],
+  "restart_history": [],
   "site_states": {
     "8.8.8.8": {
       "name": "Google DNS",
-      "total_checks": 1200,
-      "successful_checks": 1195,
-      "last_latency_ms": 8.5,
-      "average_latency_ms": 9.2
+      "address": "8.8.8.8",
+      "is_down": false,
+      "last_check_time": "2025-11-07T12:01:00Z"
     }
   }
 }
@@ -1320,8 +1316,8 @@ RestartKO maintains persistent state across restarts for:
 ### Features
 
 - **Automatic Saves**: Every 30 seconds (configurable)
-- **Atomic Writes**: Write to .tmp, then rename
-- **Corruption Handling**: Backup corrupted files
+- **Atomic Writes**: Write to a temporary file in the state directory, then rename
+- **Corruption Handling** saves malformed JSON to a separate `.corrupted` file before starting fresh. A read or backup failure stops startup. The `-status` command only reads the file.
 - **Load on Startup**: Restore previous state
 
 ---
@@ -1398,69 +1394,12 @@ Attempt router restart
 
 ### Decision Flow
 
-```
-Site Down Detected
-       │
-       ▼
-Verify with other sites
-       │
-       ▼
-Multiple sites down? ─── No ──► Continue monitoring
-       │
-      Yes
-       │
-       ▼
-Wait grace period (60s)
-       │
-       ▼
-Re-verify connectivity
-       │
-       ▼
-Still down? ─── No ──► Router recovered on its own!
-       │
-      Yes
-       │
-       ▼
-Check restart cooldown
-       │
-       ▼
-Cooldown passed? ─── No ──► Wait
-       │
-      Yes
-       │
-       ▼
-Check max retries
-       │
-       ▼
-Within limit? ─── No ──► Manual intervention required
-       │
-      Yes
-       │
-       ▼
-Try acquire cluster lock (if enabled)
-       │
-       ▼
-Lock acquired? ─── No ──► Another node handling it
-       │
-      Yes
-       │
-       ▼
-Restart Router
-       │
-       ▼
-Wait (restart_wait_seconds)
-       │
-       ▼
-Verify connectivity
-       │
-       ▼
-Success? ─── No ──► Schedule retry
-       │
-      Yes
-       │
-       ▼
-Release lock, reset counters
-```
+1. When a primary fails, check other sites in priority order. Stop if any responds or if a local error makes the result inconclusive.
+2. Check the attempt limit, retry deadline and cooldown. Wait for the grace period, then probe the affected sites again. On a retry, apply exponential backoff and repeat the probes.
+3. Check for recent successes on other primaries. In cluster mode, acquire a lease before contacting the router.
+4. If the optional uptime check suggests a recent reboot, allow extra time for recovery and recheck connectivity.
+5. Save the pending attempt. Check for recovery, shutdown or loss of the lease before sending the restart command.
+6. Verify connectivity after a successful command, record the result and release the lease. Schedule another check only within the configured attempt limit.
 
 ### Cooldown and Retry Logic
 
@@ -1489,13 +1428,9 @@ Attempt 3: Fail
 Attempt 4: BLOCKED
 ```
 
-**Retry Delay**: Extra time between retries
-```
-Attempt 1: Fail
-Wait: 10 minutes
-Re-verify connectivity
-Still down? → Attempt 2
-```
+A restart counts as successful only after connectivity verification passes. The failure count resets when an affected site recovers. The cooldown still applies to a new outage.
+
+**Retry delay.** A retry waits until both the delay after failure and the cooldown from the start of the attempt have elapsed. Backoff starts at 30 seconds, doubles with each additional failure and tops out at five minutes.
 
 ### Verification After Restart
 
@@ -1510,7 +1445,12 @@ Still down? → Attempt 2
 
 ## Systemd Service
 
-The systemd service is automatically created by `install.sh` when you choose to install as a service.
+The installer creates the systemd service. Its writable state directory is `/var/log/restartko`. If you change `state_file_path` to another directory, make that directory writable by the `restartko` user and add a systemd override with `sudo systemctl edit restartko`. For example, for `/var/lib/restartko/state.json` use the following override.
+
+```ini
+[Service]
+ReadWritePaths=/var/lib/restartko
+```
 
 The service includes:
 - ✅ **Dedicated service user** - Runs as `restartko` user (not root) for better security
@@ -1518,7 +1458,7 @@ The service includes:
 - ✅ **Smart network wait** - Actively checks for network readiness (exits immediately when ready, max 60s)
 - ✅ **Auto-restart** - Automatically restarts if service crashes
 - ✅ **Journal logging** - Logs to systemd journal (compatible with log2ram)
-- ✅ **Security hardening** - NoNewPrivileges, PrivateTmp, ProtectSystem, ProtectHome
+- ✅ **Security hardening** - PrivateTmp, ProtectSystem and ProtectHome. The installer sets NoNewPrivileges to false when raw sockets require the binary's CAP_NET_RAW capability.
 - ✅ **Resource limits** - MemoryMax 256M, LimitNOFILE 65536
 
 **Service configuration:**
@@ -1537,13 +1477,14 @@ WorkingDirectory=/opt/restartko
 
 # Wait for network to be ready before starting
 ExecStartPre=/opt/restartko/wait-for-network.sh
-ExecStart=/opt/restartko/restartko -config /opt/restartko/config.json
+ExecStart=/opt/restartko/restartko
 
 # Auto-restart if service crashes
 Restart=always
-RestartSec=10
+RestartSec=15
 
 # Security settings
+# Set to false by the installer for raw socket mode
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -1716,7 +1657,7 @@ mv state.json state.json.backup
 3. **Cooldown Period** - Set 10-20 minutes to prevent restart loops
 4. **Cluster Mode** - Use for critical installations with multiple monitoring points
 5. **Test First** - Always test ping and router connection before deployment
-6. **Router Templates** - Use `config.technicolor.json` for Technicolor routers
+6. **Router Templates** - Use the [Technicolor example](#technicolor-routers) for Technicolor routers
 7. **State Backups** - Periodically backup the state file
 8. **Log Monitoring** - Watch logs for patterns and issues
 9. **DNS Caching** - Keep TTL at 5 minutes for good balance
@@ -1725,6 +1666,13 @@ mv state.json state.json.backup
 ---
 
 ## Changelog
+
+### Unreleased
+
+- Require Go 1.26.0 or later and use the maintained `github.com/prometheus-community/pro-bing` fork for cancellable ICMP checks.
+- Persist restart reservations and retry deadlines, verify independent sites, and share cooldowns with cluster voters.
+- Require a majority for cluster restarts. Upgrade all nodes together.
+- Validate the installed configuration before replacing the running service.
 
 ### [1.2.0] - 2025-11-07
 
@@ -1805,6 +1753,8 @@ Copyright (c) 2025 RestartKO Contributors
 ---
 
 ## Contributing
+
+Run `go test -race ./...` for the main suite. Use `go test -race -tags=integration ./...` to include loopback ICMP and installer checks. The installer tests use temporary files and a simulated systemd service.
 
 Contributions are welcome! If you've successfully configured a router not listed here, please share:
 

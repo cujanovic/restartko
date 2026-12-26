@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,12 +19,26 @@ type ClusterManager struct {
 	state         *ServiceState
 	clusterStatus *ClusterStatus
 	httpServer    *http.Server
-	mu            sync.RWMutex
+	ctx           context.Context
+	cancel        context.CancelFunc
+	workers       sync.WaitGroup
+
+	// Serialize outgoing lock transactions independently of incoming requests.
+	mu          sync.Mutex
+	lockedPeers []string
+	leaseStop   chan struct{}
+	// A persisted reservation is not authority for a new process to send a
+	// command. Written under both mu and state.mu, read under either.
+	localLease      string
+	authorizedUntil time.Time // protected by state.mu, set only after saving the vote
 }
 
 // NewClusterManager creates a new cluster manager
 func NewClusterManager(config Config, state *ServiceState) *ClusterManager {
+	ctx, cancel := context.WithCancel(context.Background())
 	cm := &ClusterManager{
+		ctx:    ctx,
+		cancel: cancel,
 		config: config,
 		state:  state,
 		clusterStatus: &ClusterStatus{
@@ -32,8 +49,7 @@ func NewClusterManager(config Config, state *ServiceState) *ClusterManager {
 
 	// Initialize cluster nodes
 	for _, nodeURL := range config.ClusterNodes {
-		// Extract node ID from URL (or generate one)
-		nodeID := nodeURL // For simplicity, use URL as ID
+		nodeID := nodeURL
 		cm.clusterStatus.Nodes[nodeID] = &ClusterNode{
 			NodeID:    nodeID,
 			URL:       nodeURL,
@@ -52,6 +68,15 @@ func (cm *ClusterManager) Start() error {
 		return nil
 	}
 
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if cm.ctx.Err() != nil {
+		return cm.ctx.Err()
+	}
+	if cm.httpServer != nil {
+		return fmt.Errorf("cluster manager already started")
+	}
+
 	LogInfo("🌐 Starting cluster manager (Node ID: %s)", cm.config.NodeID)
 
 	// Start HTTP API server
@@ -60,7 +85,7 @@ func (cm *ClusterManager) Start() error {
 	}
 
 	// Start health check routine
-	go cm.healthCheckLoop()
+	cm.workers.Go(cm.healthCheckLoop)
 
 	LogInfo("✅ Cluster manager started on %s", cm.config.ClusterAPIListen)
 	return nil
@@ -77,16 +102,21 @@ func (cm *ClusterManager) startAPIServer() error {
 	mux.HandleFunc("/lock/release", cm.handleLockRelease)
 	mux.HandleFunc("/lock/status", cm.handleLockStatus)
 
-	cm.httpServer = &http.Server{
+	server := &http.Server{
 		Addr:         cm.config.ClusterAPIListen,
 		Handler:      mux,
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 	}
 
-	// Start server in goroutine
+	// Refuse to start monitoring if peers cannot reach our lock API.
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	cm.httpServer = server
 	go func() {
-		if err := cm.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			LogError("Cluster API server error: %v", err)
 		}
 	}()
@@ -99,8 +129,13 @@ func (cm *ClusterManager) healthCheckLoop() {
 	ticker := time.NewTicker(time.Duration(cm.config.ClusterHealthCheckSeconds) * time.Second)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		cm.checkClusterHealth()
+	for {
+		select {
+		case <-ticker.C:
+			cm.checkClusterHealth()
+		case <-cm.ctx.Done():
+			return
+		}
 	}
 }
 
@@ -119,7 +154,7 @@ func (cm *ClusterManager) checkClusterHealth() {
 	for nodeID, nodeURL := range nodeChecks {
 		healthy := cm.checkNodeHealth(nodeURL)
 		healthResults[nodeID] = healthy
-		
+
 		if !healthy {
 			LogDebug("Node %s is unhealthy", nodeID)
 		}
@@ -145,7 +180,11 @@ func (cm *ClusterManager) checkNodeHealth(nodeURL string) bool {
 		Timeout: 5 * time.Second,
 	}
 
-	resp, err := client.Get(nodeURL + "/health")
+	req, err := http.NewRequestWithContext(cm.ctx, http.MethodGet, nodeURL+"/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
@@ -163,180 +202,296 @@ func (cm *ClusterManager) checkNodeHealth(nodeURL string) bool {
 	return healthResp.Healthy
 }
 
-// TryAcquireLock attempts to acquire the cluster lock
-// Uses atomic compare-and-swap to prevent race conditions
+func (lock *ClusterLock) active(now time.Time) bool {
+	return lock != nil && lock.IsLocked && now.Before(lock.ExpiresAt)
+}
+
+// The caller holds state.mu. Pending attempts are checked separately because
+// they have no deadline until the router operation finishes.
+func (state *ServiceState) restartBlockedUntilLocked(cooldownMinutes int) time.Time {
+	until := state.PeerCooldownUntil
+	if state.NextRetryAt.After(until) {
+		until = state.NextRetryAt
+	}
+	if !state.LastRestartAttempt.IsZero() {
+		end := state.LastRestartAttempt.Add(time.Duration(cooldownMinutes) * time.Minute)
+		if end.After(until) {
+			until = end
+		}
+	}
+	return until
+}
+
+func (cm *ClusterManager) restartBlockedLocked(now time.Time) bool {
+	return cm.state.PendingRestart != nil || now.Before(cm.state.restartBlockedUntilLocked(cm.config.RestartCooldownMinutes))
+}
+
+// TryAcquireLock requires a majority of the fixed membership, including this
+// node. A health check may exclude a peer from contact, never from the quorum.
 func (cm *ClusterManager) TryAcquireLock(reason string, downSites []string) (bool, error) {
 	if !cm.config.ClusterEnabled {
-		// No cluster mode, always allow
 		return true, nil
 	}
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
 
-	LogInfo("Attempting to acquire cluster lock (reason: %s)", reason)
-
-	// Atomically try to acquire the local lock first
-	// This prevents TOCTOU race conditions
-	acquired := cm.tryAcquireLocalLockAtomic(reason, downSites)
-	if !acquired {
-		LogWarn("Cannot acquire local lock - another operation in progress")
-		return false, fmt.Errorf("local lock already held")
+	if err := cm.ctx.Err(); err != nil {
+		return false, err
 	}
-
-	// Check all nodes in cluster
-	lockRequest := LockRequest{
-		NodeID:    cm.config.NodeID,
-		Reason:    reason,
-		DownSites: downSites,
-		Timestamp: time.Now(),
+	if cm.leaseStop != nil && !cm.isLockHeld() {
+		cm.releaseLocks()
 	}
-
-	// Track if we need to rollback
-	allNodesApproved := true
-
-	// Try to acquire lock from each node
-	for _, node := range cm.clusterStatus.Nodes {
-		if !node.IsHealthy {
-			LogDebug("Skipping unhealthy node: %s", node.NodeID)
+	if !cm.reserveLocalLock(reason) {
+		return false, fmt.Errorf("local lock held or restart delayed")
+	}
+	request := LockRequest{
+		NodeID: cm.config.NodeID, LeaseID: cm.localLease, Reason: reason,
+		DownSites: append([]string(nil), downSites...), Timestamp: time.Now(),
+	}
+	peers := cm.snapshotNodes()
+	for _, address := range cm.config.ClusterNodes {
+		node := peers[address]
+		if !node.IsHealthy && !node.LastHealthCheck.IsZero() && !cm.checkNodeHealth(address) {
 			continue
 		}
-
-		acquired, err := cm.requestLockFromNode(node.URL, lockRequest)
-		if err != nil {
-			LogWarn("Failed to contact node %s: %v", node.NodeID, err)
-			continue
-		}
-
-		if !acquired {
-			LogWarn("Node %s denied lock acquisition", node.NodeID)
-			allNodesApproved = false
-			break
-		}
+		cm.lockedPeers = append(cm.lockedPeers, address)
 	}
-
-	if !allNodesApproved {
-		// Rollback - release the local lock we acquired
-		cm.releaseLocalLock()
-		return false, fmt.Errorf("lock denied by cluster node")
+	if err := cm.confirmLease(request); err != nil {
+		cm.releaseLocks()
+		return false, err
 	}
-
+	stop := make(chan struct{})
+	cm.leaseStop = stop
+	cm.workers.Go(func() { cm.renewLease(request, stop) })
 	LogInfo("✅ Cluster lock acquired successfully")
 	return true, nil
 }
 
-// ReleaseLock releases the cluster lock
+// The caller holds cm.mu. Require a distinct vote from each contacted peer,
+// and cap local authority at the earliest conservative peer deadline.
+func (cm *ClusterManager) confirmLease(request LockRequest) error {
+	required := (len(cm.config.ClusterNodes)+1)/2 + 1
+	if len(cm.lockedPeers)+1 < required {
+		cm.lockedPeers = nil
+		return fmt.Errorf("cluster quorum unavailable: need %d nodes", required)
+	}
+	deadline := request.Timestamp.Add(time.Duration(cm.config.ClusterLockTimeoutSeconds) * time.Second)
+	voters := map[string]bool{cm.config.NodeID: true}
+	for i, address := range cm.lockedPeers {
+		node, until, err := cm.requestLockFromNode(address, request)
+		if err != nil || voters[node] {
+			if !request.Renewal {
+				// Include the failed request, which may have lost its response.
+				cm.lockedPeers = cm.lockedPeers[:i+1]
+			}
+			if err != nil {
+				return fmt.Errorf("requesting lock from %s: %w", address, err)
+			}
+			return fmt.Errorf("duplicate cluster voter %q", node)
+		}
+		voters[node] = true
+		if until.Before(deadline) {
+			deadline = until
+		}
+	}
+
+	cm.state.mu.Lock()
+	lock := cm.state.ClusterLock
+	now := time.Now()
+	if !lock.active(now) || lock.LeaseID != request.LeaseID || lock.LockedBy != cm.config.NodeID || !now.Before(deadline) {
+		cm.state.mu.Unlock()
+		return fmt.Errorf("local reservation expired or lost while requesting peer locks")
+	}
+	lock.RestartInProgress = true
+	lock.ExpiresAt = deadline
+	cm.state.mu.Unlock()
+	if err := cm.saveVote(); err != nil {
+		return err
+	}
+	cm.state.mu.Lock()
+	defer cm.state.mu.Unlock()
+	if cm.ctx.Err() != nil || cm.state.ClusterLock != lock || !lock.active(time.Now()) {
+		return fmt.Errorf("lease no longer valid")
+	}
+	cm.authorizedUntil = deadline
+	return nil
+}
+
+// A voter must remember its grant across a service restart.
+func (cm *ClusterManager) saveVote() error {
+	if cm.config.StateFilePath == "" {
+		return nil
+	}
+	return SaveState(cm.state, cm.config.StateFilePath)
+}
+
+// Keep short leases alive during power-loss delays and post-restart verification.
+// A peer that stops hearing from the owner still expires the lock independently.
+func (cm *ClusterManager) renewLease(request LockRequest, stop <-chan struct{}) {
+	interval := time.Duration(cm.config.ClusterLockTimeoutSeconds) * time.Second / 3
+	// Peers may use the minimum configured timeout of 30 seconds.
+	if interval <= 0 || interval > 10*time.Second {
+		interval = 10 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-cm.ctx.Done():
+			return
+		case <-ticker.C:
+			if !cm.refreshLease(request, stop) {
+				return
+			}
+		}
+	}
+}
+
+func (cm *ClusterManager) refreshLease(request LockRequest, stop <-chan struct{}) bool {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if cm.leaseStop != stop || !cm.isLockHeld() {
+		return false
+	}
+	request.Timestamp = time.Now()
+	request.Renewal = true
+	if err := cm.confirmLease(request); err != nil {
+		LogWarn("Cluster lock renewal failed: %v", err)
+		// Stop authorizing commands without allowing another restart while
+		// an already issued command is still being verified.
+		cm.revokeAuthority()
+		return false
+	}
+	return true
+}
+
+// ReleaseLock releases the cluster lock, including peers whose health has changed.
 func (cm *ClusterManager) ReleaseLock() error {
 	if !cm.config.ClusterEnabled {
 		return nil
 	}
-
-	LogInfo("Releasing cluster lock")
-
-	// Release on all nodes
-	for _, node := range cm.clusterStatus.Nodes {
-		if !node.IsHealthy {
-			continue
-		}
-
-		if err := cm.releaseLockOnNode(node.URL); err != nil {
-			LogWarn("Failed to release lock on node %s: %v", node.NodeID, err)
-		}
-	}
-
-	// Release local lock
-	cm.releaseLocalLock()
-
-	LogInfo("✅ Cluster lock released")
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	cm.releaseLocks()
 	return nil
 }
 
-// tryAcquireLocalLockAtomic atomically checks and acquires the local lock
-// Returns true if lock was acquired, false if lock is already held
-// This eliminates the TOCTOU race condition
-func (cm *ClusterManager) tryAcquireLocalLockAtomic(reason string, downSites []string) bool {
+// The caller holds cm.mu. Also used for rolling back partial acquisitions.
+func (cm *ClusterManager) releaseLocks() {
+	cm.revokeAuthority()
+	var cooldownEnd time.Time
+	if cm.leaseStop != nil {
+		// Propagate only an actual attempt under this lease. An acquisition
+		// rollback or a canceled restart must not start a cooldown.
+		cm.state.mu.RLock()
+		lock, attempt := cm.state.ClusterLock, cm.state.LastRestartAttempt
+		if lock != nil && lock.LeaseID == cm.localLease && lock.LockedBy == cm.config.NodeID &&
+			cm.state.PendingRestart == nil && !attempt.IsZero() && !attempt.Before(lock.LockedAt) {
+			cooldownEnd = attempt.Add(time.Duration(cm.config.RestartCooldownMinutes) * time.Minute)
+		}
+		cm.state.mu.RUnlock()
+		close(cm.leaseStop)
+		cm.leaseStop = nil
+	}
+	for _, address := range cm.lockedPeers {
+		if err := cm.releaseLockOnNode(address, cooldownEnd); err != nil {
+			LogWarn("Failed to release lock on node %s: %v", address, err)
+		}
+	}
+	cm.lockedPeers = nil
+	cm.releaseLocalLock()
+}
+
+// Start with a provisional local reservation. A concurrent contender with a
+// smaller ID can win the tie until we have collected our peer votes.
+func (cm *ClusterManager) reserveLocalLock(reason string) bool {
 	cm.state.mu.Lock()
 	defer cm.state.mu.Unlock()
-	
 	now := time.Now()
-	
-	// Check if we can acquire
-	if cm.state.ClusterLock != nil {
-		// Check if lock is expired
-		if now.Before(cm.state.ClusterLock.ExpiresAt) {
-			// Lock is still valid
-			// Check if we already hold it
-			if cm.state.ClusterLock.LockedBy == cm.config.NodeID {
-				// We already hold it, refresh the expiry
-				timeout := time.Duration(cm.config.ClusterLockTimeoutSeconds) * time.Second
-				cm.state.ClusterLock.ExpiresAt = now.Add(timeout)
-				LogDebug("Refreshed existing lock (expires at: %s)", formatTimestamp(cm.state.ClusterLock.ExpiresAt))
-				return true
-			}
-			// Someone else holds the lock
-			if cm.state.ClusterLock.IsLocked {
-				return false
-			}
-		}
-		// Lock is expired, we can take it
+	if cm.state.ClusterLock.active(now) || cm.restartBlockedLocked(now) {
+		return false
 	}
-	
-	// Atomically acquire the lock
-	timeout := time.Duration(cm.config.ClusterLockTimeoutSeconds) * time.Second
+	cm.localLease = rand.Text()
 	cm.state.ClusterLock = &ClusterLock{
-		IsLocked:          true,
-		LockedBy:          cm.config.NodeID,
-		LockedAt:          now,
-		ExpiresAt:         now.Add(timeout),
-		LockReason:        reason,
-		RestartInProgress: true,
+		LeaseID: cm.localLease, IsLocked: true, LockedBy: cm.config.NodeID,
+		LockedAt: now, ExpiresAt: now.Add(time.Duration(cm.config.ClusterLockTimeoutSeconds) * time.Second),
+		LockReason: reason,
 	}
-
-	LogDebug("Local lock acquired atomically (expires at: %s)", formatTimestamp(cm.state.ClusterLock.ExpiresAt))
 	return true
 }
 
-// releaseLocalLock releases the local lock
+func (cm *ClusterManager) revokeAuthority() {
+	cm.state.mu.Lock()
+	cm.authorizedUntil = time.Time{}
+	cm.state.mu.Unlock()
+}
+
 func (cm *ClusterManager) releaseLocalLock() {
 	cm.state.mu.Lock()
-	defer cm.state.mu.Unlock()
-
-	if cm.state.ClusterLock != nil && cm.state.ClusterLock.LockedBy == cm.config.NodeID {
+	lock := cm.state.ClusterLock
+	released := lock != nil && cm.localLease != "" && lock.LeaseID == cm.localLease && lock.LockedBy == cm.config.NodeID
+	if released {
 		cm.state.ClusterLock = nil
-		LogDebug("Local lock released")
+	}
+	cm.state.mu.Unlock()
+	if released {
+		if err := cm.saveVote(); err != nil {
+			LogWarn("Failed to save cluster lock release: %v", err)
+		}
 	}
 }
 
-// requestLockFromNode requests lock from a remote node
-func (cm *ClusterManager) requestLockFromNode(nodeURL string, request LockRequest) (bool, error) {
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-	}
-
+// Measure the timeout from before the request to avoid clock skew and ensure
+// time spent waiting on the network cannot extend a grant.
+func (cm *ClusterManager) requestLockFromNode(nodeURL string, request LockRequest) (string, time.Time, error) {
+	client := &http.Client{Timeout: 5 * time.Second}
 	data, err := json.Marshal(request)
 	if err != nil {
-		return false, fmt.Errorf("failed to marshal request: %v", err)
+		return "", time.Time{}, err
 	}
-
-	resp, err := client.Post(nodeURL+"/lock/acquire", "application/json", bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(cm.ctx, http.MethodPost, nodeURL+"/lock/acquire", bytes.NewReader(data))
 	if err != nil {
-		return false, fmt.Errorf("request failed: %v", err)
+		return "", time.Time{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	sent := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", time.Time{}, err
 	}
 	defer resp.Body.Close()
-
-	var lockResp LockResponse
-	if err := json.NewDecoder(resp.Body).Decode(&lockResp); err != nil {
-		return false, fmt.Errorf("failed to decode response: %v", err)
+	if resp.StatusCode != http.StatusOK {
+		return "", time.Time{}, fmt.Errorf("acquire failed with status: %d", resp.StatusCode)
 	}
-
-	return lockResp.Success, nil
+	var reply LockResponse
+	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
+		return "", time.Time{}, fmt.Errorf("failed to decode response: %w", err)
+	}
+	if !reply.Success || !reply.Locked || reply.LockedBy != request.NodeID ||
+		reply.LeaseID != request.LeaseID || reply.NodeID == "" || reply.LeaseSeconds <= 0 ||
+		int64(reply.LeaseSeconds) > (1<<63-1)/int64(time.Second) {
+		return "", time.Time{}, fmt.Errorf("peer did not confirm lock ownership")
+	}
+	return reply.NodeID, sent.Add(time.Duration(reply.LeaseSeconds) * time.Second), nil
 }
 
-// releaseLockOnNode releases lock on a remote node
-func (cm *ClusterManager) releaseLockOnNode(nodeURL string) error {
+type lockRelease struct {
+	NodeID          string `json:"node_id"`
+	LeaseID         string `json:"lease_id"`
+	CooldownSeconds int64  `json:"cooldown_seconds,omitempty"`
+}
+
+// releaseLockOnNode reports a relative delay to avoid comparing clocks.
+func (cm *ClusterManager) releaseLockOnNode(nodeURL string, cooldownEnd time.Time) error {
 	client := &http.Client{
 		Timeout: 5 * time.Second,
 	}
 
-	request := map[string]string{
-		"node_id": cm.config.NodeID,
+	request := lockRelease{NodeID: cm.config.NodeID, LeaseID: cm.localLease}
+	if remaining := time.Until(cooldownEnd); remaining > 0 {
+		request.CooldownSeconds = int64((remaining-1)/time.Second) + 1
 	}
 
 	data, err := json.Marshal(request)
@@ -374,9 +529,12 @@ func (cm *ClusterManager) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (cm *ClusterManager) handleStatus(w http.ResponseWriter, r *http.Request) {
-	cm.state.mu.RLock()
-	defer cm.state.mu.RUnlock()
+	var nodes map[string]*ClusterNode
+	if cm.config.ClusterEnabled {
+		nodes = cm.snapshotNodes()
+	}
 
+	cm.state.mu.RLock()
 	response := StatusResponse{
 		NodeID:             cm.config.NodeID,
 		ServiceUptime:      time.Since(cm.state.ServiceStartTime).Seconds(),
@@ -385,16 +543,20 @@ func (cm *ClusterManager) handleStatus(w http.ResponseWriter, r *http.Request) {
 		PowerLossSuspected: cm.state.PowerLossSuspected,
 		Sites:              cm.state.SiteStates,
 		ClusterEnabled:     cm.config.ClusterEnabled,
-		ClusterLock:        cm.state.ClusterLock,
-		RestartHistory:     GetRecentRestarts(cm.state, 10),
+		ClusterNodes:       nodes,
+		RestartHistory:     cm.state.recentRestartsLocked(10),
 	}
-
-	if cm.config.ClusterEnabled {
-		response.ClusterNodes = cm.clusterStatus.Nodes
+	if cm.state.ClusterLock.active(time.Now()) {
+		response.ClusterLock = cm.state.ClusterLock
 	}
-
+	data, err := json.Marshal(response)
+	cm.state.mu.RUnlock()
+	if err != nil {
+		http.Error(w, "Failed to encode status", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	w.Write(data)
 }
 
 func (cm *ClusterManager) handleLockAcquire(w http.ResponseWriter, r *http.Request) {
@@ -409,46 +571,73 @@ func (cm *ClusterManager) handleLockAcquire(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Atomically check and record the remote lock request
-	// This prevents race conditions when multiple nodes request locks simultaneously
+	if strings.TrimSpace(request.NodeID) == "" || request.NodeID == cm.config.NodeID {
+		http.Error(w, "Invalid peer node ID", http.StatusBadRequest)
+		return
+	}
+
+	if cm.ctx.Err() != nil {
+		http.Error(w, "Cluster stopping", http.StatusServiceUnavailable)
+		return
+	}
 	cm.state.mu.Lock()
-	
-	canAcquire := true
 	now := time.Now()
-	
-	if cm.state.ClusterLock != nil {
-		// Check if lock is expired
-		if now.Before(cm.state.ClusterLock.ExpiresAt) && cm.state.ClusterLock.IsLocked {
-			// Lock is still valid and held
-			if cm.state.ClusterLock.LockedBy != request.NodeID {
-				// Someone else holds the lock
-				canAcquire = false
+	if !request.Renewal && cm.restartBlockedLocked(now) {
+		cm.state.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(LockResponse{NodeID: cm.config.NodeID, Message: "Restart pending or delayed"})
+		return
+	}
+	lock := cm.state.ClusterLock
+	// Never resurrect an expired lease or let a stale request from the same
+	// node take over a newer lease. Resolve only provisional local ties.
+	active := lock.active(now)
+	if request.Renewal && !active {
+		cm.state.mu.Unlock()
+		http.Error(w, "Lease expired", http.StatusConflict)
+		return
+	}
+	canAcquire := !active
+	if active && request.Renewal {
+		canAcquire = request.LeaseID != "" && lock.LeaseID == request.LeaseID && lock.LockedBy == request.NodeID
+	} else if active {
+		canAcquire = !lock.RestartInProgress && lock.LockedBy == cm.config.NodeID && request.NodeID < cm.config.NodeID
+	}
+	previous := lock
+	if canAcquire {
+		started := now
+		if request.Renewal {
+			started = lock.LockedAt
+		}
+		lock = &ClusterLock{
+			LeaseID: request.LeaseID, IsLocked: true, LockedBy: request.NodeID, LockedAt: started,
+			ExpiresAt:  now.Add(time.Duration(cm.config.ClusterLockTimeoutSeconds) * time.Second),
+			LockReason: request.Reason, RestartInProgress: true,
+		}
+		cm.state.ClusterLock = lock
+	}
+	response := LockResponse{
+		Success: canAcquire, Locked: true, LockedBy: lock.LockedBy, ExpiresAt: lock.ExpiresAt,
+		NodeID: cm.config.NodeID, LeaseID: request.LeaseID, LeaseSeconds: cm.config.ClusterLockTimeoutSeconds,
+	}
+	cm.state.mu.Unlock()
+	if canAcquire {
+		if err := cm.saveVote(); err != nil {
+			cm.state.mu.Lock()
+			if cm.state.ClusterLock == lock {
+				cm.state.ClusterLock = previous
 			}
+			cm.state.mu.Unlock()
+			LogError("Failed to persist peer lock: %v", err)
+			http.Error(w, "Unable to persist lock", http.StatusServiceUnavailable)
+			return
 		}
 	}
-
-	response := LockResponse{
-		Success: canAcquire,
-		Locked:  !canAcquire,
-	}
-
-	if cm.state.ClusterLock != nil {
-		response.LockedBy = cm.state.ClusterLock.LockedBy
-		response.ExpiresAt = cm.state.ClusterLock.ExpiresAt
-	}
-
 	if canAcquire {
 		response.Message = "Lock granted"
-		// Record that we've approved this node's lock request
-		// The requesting node will acquire its own local lock
-		LogDebug("Lock request approved for node %s (reason: %s)", request.NodeID, request.Reason)
 	} else {
-		response.Message = fmt.Sprintf("Lock held by %s until %s", 
-			response.LockedBy, formatTimestamp(response.ExpiresAt))
-		LogDebug("Lock request denied for node %s - held by %s", request.NodeID, response.LockedBy)
+		response.Message = fmt.Sprintf("Lock held by %s until %s", response.LockedBy, formatTimestamp(response.ExpiresAt))
 	}
-	
-	cm.state.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
@@ -460,20 +649,44 @@ func (cm *ClusterManager) handleLockRelease(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	var request map[string]string
+	var request lockRelease
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		http.Error(w, "Invalid request", http.StatusBadRequest)
 		return
 	}
 
-	nodeID := request["node_id"]
+	nodeID := request.NodeID
+	if strings.TrimSpace(nodeID) == "" || nodeID == cm.config.NodeID {
+		http.Error(w, "Invalid peer node ID", http.StatusBadRequest)
+		return
+	}
 
 	// Release lock if held by requesting node
 	cm.state.mu.Lock()
-	if cm.state.ClusterLock != nil && cm.state.ClusterLock.LockedBy == nodeID {
-		cm.state.ClusterLock = nil
+	now, lock := time.Now(), cm.state.ClusterLock
+	if lock.active(now) && (lock.LockedBy != nodeID || lock.LeaseID != request.LeaseID) {
+		cm.state.mu.Unlock()
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(APIResponse{Success: false, Message: "Lock held by another node", Timestamp: time.Now()})
+		return
 	}
+	// A repeated, expired, or legacy release cannot extend the delay.
+	if lock.active(now) && request.LeaseID != "" && request.CooldownSeconds > 0 {
+		seconds := request.CooldownSeconds
+		if limit := int64(cm.config.RestartCooldownMinutes) * 60; seconds > limit {
+			seconds = limit
+		}
+		until := now.Add(time.Duration(seconds) * time.Second)
+		if seconds > 0 && until.After(cm.state.PeerCooldownUntil) {
+			cm.state.PeerCooldownUntil = until
+		}
+	}
+	cm.state.ClusterLock = nil
 	cm.state.mu.Unlock()
+	if err := cm.saveVote(); err != nil {
+		http.Error(w, "Unable to persist lock release", http.StatusServiceUnavailable)
+		return
+	}
 
 	response := APIResponse{
 		Success:   true,
@@ -487,10 +700,9 @@ func (cm *ClusterManager) handleLockRelease(w http.ResponseWriter, r *http.Reque
 
 func (cm *ClusterManager) handleLockStatus(w http.ResponseWriter, r *http.Request) {
 	cm.state.mu.RLock()
-	defer cm.state.mu.RUnlock()
 
 	var response LockResponse
-	if cm.state.ClusterLock != nil && cm.state.ClusterLock.IsLocked {
+	if cm.state.ClusterLock.active(time.Now()) {
 		response.Locked = true
 		response.LockedBy = cm.state.ClusterLock.LockedBy
 		response.ExpiresAt = cm.state.ClusterLock.ExpiresAt
@@ -500,6 +712,7 @@ func (cm *ClusterManager) handleLockStatus(w http.ResponseWriter, r *http.Reques
 		response.Message = "Lock available"
 	}
 
+	cm.state.mu.RUnlock()
 	response.Success = true
 
 	w.Header().Set("Content-Type", "application/json")
@@ -512,25 +725,28 @@ func (cm *ClusterManager) isRestartActive() bool {
 	cm.state.mu.RLock()
 	defer cm.state.mu.RUnlock()
 
-	if cm.state.ClusterLock == nil {
-		return false
-	}
-
-	return cm.state.ClusterLock.RestartInProgress && 
-		time.Now().Before(cm.state.ClusterLock.ExpiresAt)
+	lock := cm.state.ClusterLock
+	return lock.active(time.Now()) && lock.RestartInProgress
 }
 
 func (cm *ClusterManager) isLockHeld() bool {
 	cm.state.mu.RLock()
 	defer cm.state.mu.RUnlock()
+	lock := cm.state.ClusterLock
+	now := time.Now()
+	return cm.ctx.Err() == nil && now.Before(cm.authorizedUntil) && lock.active(now) && lock.RestartInProgress &&
+		lock.LockedBy == cm.config.NodeID && cm.localLease != "" && lock.LeaseID == cm.localLease
+}
 
-	if cm.state.ClusterLock == nil {
-		return false
+func (cm *ClusterManager) snapshotNodes() map[string]*ClusterNode {
+	cm.clusterStatus.mu.RLock()
+	defer cm.clusterStatus.mu.RUnlock()
+	nodes := make(map[string]*ClusterNode, len(cm.clusterStatus.Nodes))
+	for id, node := range cm.clusterStatus.Nodes {
+		nodeCopy := *node
+		nodes[id] = &nodeCopy
 	}
-
-	return cm.state.ClusterLock.IsLocked && 
-		cm.state.ClusterLock.LockedBy == cm.config.NodeID &&
-		time.Now().Before(cm.state.ClusterLock.ExpiresAt)
+	return nodes
 }
 
 // GetClusterStatus returns current cluster status
@@ -538,24 +754,13 @@ func (cm *ClusterManager) GetClusterStatus() *ClusterStatus {
 	if !cm.config.ClusterEnabled {
 		return nil
 	}
-
+	status := &ClusterStatus{LocalNode: cm.config.NodeID, Nodes: cm.snapshotNodes()}
 	cm.clusterStatus.mu.RLock()
-	defer cm.clusterStatus.mu.RUnlock()
-
-	// Return a copy
-	status := &ClusterStatus{
-		LocalNode:   cm.clusterStatus.LocalNode,
-		Nodes:       make(map[string]*ClusterNode),
-		LastUpdated: cm.clusterStatus.LastUpdated,
-	}
-
-	for id, node := range cm.clusterStatus.Nodes {
-		nodeCopy := *node
-		status.Nodes[id] = &nodeCopy
-	}
+	status.LastUpdated = cm.clusterStatus.LastUpdated
+	cm.clusterStatus.mu.RUnlock()
 
 	cm.state.mu.RLock()
-	if cm.state.ClusterLock != nil {
+	if cm.state.ClusterLock.active(time.Now()) {
 		lockCopy := *cm.state.ClusterLock
 		status.Lock = &lockCopy
 	}
@@ -566,6 +771,9 @@ func (cm *ClusterManager) GetClusterStatus() *ClusterStatus {
 
 // Stop stops the cluster manager
 func (cm *ClusterManager) Stop() error {
+	cm.cancel()
+	cm.ReleaseLock()
+	cm.workers.Wait()
 	if cm.httpServer != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -573,4 +781,3 @@ func (cm *ClusterManager) Stop() error {
 	}
 	return nil
 }
-

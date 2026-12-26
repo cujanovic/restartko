@@ -1,114 +1,127 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Config represents the configuration structure
 type Config struct {
 	// Monitoring settings
-	PingIntervalSeconds      int      `json:"ping_interval_seconds"`
-	PingCount                int      `json:"ping_count"`
-	PingTimeoutSeconds       int      `json:"ping_timeout_seconds"`
-	VerificationSiteCount    int      `json:"verification_site_count"` // Number of other sites to check when one is down
-	
+	PingIntervalSeconds   int `json:"ping_interval_seconds"`
+	PingCount             int `json:"ping_count"`
+	PingTimeoutSeconds    int `json:"ping_timeout_seconds"`
+	VerificationSiteCount int `json:"verification_site_count"` // Number of other sites to check when one is down
+
 	// Restart settings
-	RestartCooldownMinutes       int      `json:"restart_cooldown_minutes"`       // Minimum time between restart attempts
-	RestartGracePeriodSeconds    int      `json:"restart_grace_period_seconds"`   // Wait time before restart to allow router self-recovery
-	RestartWaitSeconds           int      `json:"restart_wait_seconds"`           // Wait time after restart before verification
-	RestartMaxRetries            int      `json:"restart_max_retries"`            // Max consecutive restart attempts
-	RestartRetryDelayMinutes     int      `json:"restart_retry_delay_minutes"`    // Delay between retry attempts
-	PostRestartPingCount         int      `json:"post_restart_ping_count"`        // Number of verification pings after restart
-	
+	RestartCooldownMinutes    int `json:"restart_cooldown_minutes"`     // Minimum time between restart attempts
+	RestartGracePeriodSeconds int `json:"restart_grace_period_seconds"` // Wait time before restart to allow router self-recovery
+	RestartWaitSeconds        int `json:"restart_wait_seconds"`         // Wait time after restart before verification
+	RestartMaxRetries         int `json:"restart_max_retries"`          // Max consecutive restart attempts
+	RestartRetryDelayMinutes  int `json:"restart_retry_delay_minutes"`  // Delay between retry attempts
+	PostRestartPingCount      int `json:"post_restart_ping_count"`      // Number of verification pings after restart
+
 	// Cluster settings
-	ClusterEnabled           bool     `json:"cluster_enabled"`
-	NodeID                   string   `json:"node_id"`                     // Unique identifier for this node
-	ClusterNodes             []string `json:"cluster_nodes"`               // List of other node URLs (http://ip:port)
-	ClusterAllNodeIDs        []string `json:"cluster_all_node_ids"`        // List of ALL node IDs in cluster for stagger calculation (optional)
-	ClusterAPIPort           int      `json:"cluster_api_port"`
-	ClusterAPIListen         string   `json:"cluster_api_listen"`
-	ClusterLockTimeoutSeconds int     `json:"cluster_lock_timeout_seconds"` // How long a lock is valid
-	ClusterHealthCheckSeconds int     `json:"cluster_health_check_seconds"` // How often to check other nodes
-	ClusterStaggerSeconds    int      `json:"cluster_stagger_seconds"`     // Stagger ping checks across cluster nodes (0=disabled)
-	
+	ClusterEnabled            bool     `json:"cluster_enabled"`
+	NodeID                    string   `json:"node_id"`              // Unique identifier for this node
+	ClusterNodes              []string `json:"cluster_nodes"`        // List of other node URLs (http://ip:port)
+	ClusterAllNodeIDs         []string `json:"cluster_all_node_ids"` // List of ALL node IDs in cluster for stagger calculation (optional)
+	ClusterAPIPort            int      `json:"cluster_api_port"`
+	ClusterAPIListen          string   `json:"cluster_api_listen"`
+	ClusterLockTimeoutSeconds int      `json:"cluster_lock_timeout_seconds"` // How long a lock is valid
+	ClusterHealthCheckSeconds int      `json:"cluster_health_check_seconds"` // How often to check other nodes
+	ClusterStaggerSeconds     int      `json:"cluster_stagger_seconds"`      // Stagger ping checks across cluster nodes (0=disabled)
+
 	// State persistence
-	StateFilePath            string   `json:"state_file_path"`
-	StateSaveIntervalSeconds int      `json:"state_save_interval_seconds"`
-	
+	StateFilePath            string `json:"state_file_path"`
+	StateSaveIntervalSeconds int    `json:"state_save_interval_seconds"`
+
 	// Power loss handling
-	PowerLossGracePeriodMinutes int   `json:"power_loss_grace_period_minutes"` // Time to wait after startup before assuming power loss
-	PowerLossRestartDelayMinutes int   `json:"power_loss_restart_delay_minutes"` // Extra delay after detected power loss
-	
+	PowerLossGracePeriodMinutes  int `json:"power_loss_grace_period_minutes"`  // Time to wait after startup before assuming power loss
+	PowerLossRestartDelayMinutes int `json:"power_loss_restart_delay_minutes"` // Extra delay after detected power loss
+
 	// DNS caching
-	DNSCacheTTLMinutes       int      `json:"dns_cache_ttl_minutes"` // How long to cache DNS resolutions
-	
+	DNSCacheTTLMinutes int `json:"dns_cache_ttl_minutes"` // How long to cache DNS resolutions
+
 	// Raw sockets
-	UseRawSockets            bool     `json:"use_raw_sockets"` // Use raw sockets for ICMP (requires privileges)
-	
+	UseRawSockets bool `json:"use_raw_sockets"` // Use raw sockets for ICMP (requires privileges)
+
 	// Logging
-	LogLevel                 string   `json:"log_level"` // debug, info, warn, error
-	LogSuccessfulPings       *bool    `json:"log_successful_pings,omitempty"` // Log successful ping results (default: true)
-	
+	LogLevel           string `json:"log_level"`                      // debug, info, warn, error
+	LogSuccessfulPings *bool  `json:"log_successful_pings,omitempty"` // Log successful ping results (default: true)
+
 	// Sites to monitor
-	Sites                    []Site   `json:"sites"`
-	
+	Sites []Site `json:"sites"`
+
 	// Router configuration
-	Router                   RouterConfig `json:"router"`
+	Router RouterConfig `json:"router"`
 }
 
 // Site represents a site to monitor
 type Site struct {
-	Name                 string `json:"name"`
-	Address              string `json:"address"` // IP or hostname
-	Priority             int    `json:"priority"` // Higher priority sites are checked first for verification
-	VerificationOnly     bool   `json:"verification_only"` // If true, only used for verification, not primary monitoring
+	Name             string `json:"name"`
+	Address          string `json:"address"`           // IP or hostname
+	Priority         int    `json:"priority"`          // Higher priority sites are checked first for verification
+	VerificationOnly bool   `json:"verification_only"` // If true, only used for verification, not primary monitoring
 }
 
 // RouterConfig represents router configuration
 type RouterConfig struct {
-	Type                 string            `json:"type"`      // "generic_http", "telnet", "ssh"
-	Address              string            `json:"address"`   // Router IP or hostname
-	Username             string            `json:"username"`
-	Password             string            `json:"password"`
-	
+	Type     string `json:"type"`    // "generic_http", "ssh"
+	Address  string `json:"address"` // Router IP or hostname
+	Username string `json:"username"`
+	Password string `json:"password"`
+
 	// HTTP-based router settings
-	LoginURL             string            `json:"login_url"`
-	RestartURL           string            `json:"restart_url"`
-	LoginMethod          string            `json:"login_method"`    // POST, GET
-	LoginFormFields      map[string]string `json:"login_form_fields"` // Field name -> value mapping
-	RestartMethod        string            `json:"restart_method"`  // POST, GET
-	RestartFormFields    map[string]string `json:"restart_form_fields"`
-	SessionCookieName    string            `json:"session_cookie_name"` // Optional: cookie name for session
-	VerifySSL            bool              `json:"verify_ssl"`
-	
+	LoginURL          string            `json:"login_url"`
+	RestartURL        string            `json:"restart_url"`
+	LoginMethod       string            `json:"login_method"`      // POST, GET
+	LoginFormFields   map[string]string `json:"login_form_fields"` // Field name -> value mapping
+	RestartMethod     string            `json:"restart_method"`    // POST, GET
+	RestartFormFields map[string]string `json:"restart_form_fields"`
+	SessionCookieName string            `json:"session_cookie_name"` // Optional: cookie name for session
+	VerifySSL         bool              `json:"verify_ssl"`
+
 	// CSRF token support
-	CSRFEnabled          bool              `json:"csrf_enabled"`           // Enable CSRF token handling
-	CSRFTokenURL         string            `json:"csrf_token_url"`         // URL to fetch CSRF token from (if different from restart URL)
-	CSRFTokenField       string            `json:"csrf_token_field"`       // Form field name for CSRF token (default: "csrftoken")
-	CSRFTokenPattern     string            `json:"csrf_token_pattern"`     // Regex pattern to extract token from HTML
-	CSRFTokenInputName   string            `json:"csrf_token_input_name"`  // HTML input name attribute to extract token from
-	
+	CSRFEnabled        bool   `json:"csrf_enabled"`          // Enable CSRF token handling
+	CSRFTokenURL       string `json:"csrf_token_url"`        // URL to fetch CSRF token from (if different from restart URL)
+	CSRFTokenField     string `json:"csrf_token_field"`      // Form field name for CSRF token (default: "csrftoken")
+	CSRFTokenPattern   string `json:"csrf_token_pattern"`    // Regex pattern to extract token from HTML
+	CSRFTokenInputName string `json:"csrf_token_input_name"` // HTML input name attribute to extract token from
+
 	// Router uptime check (for power loss detection)
-	UptimeCheckEnabled   bool              `json:"uptime_check_enabled"`   // Enable router uptime checking
-	UptimeCheckURL       string            `json:"uptime_check_url"`       // URL to fetch router uptime from
-	UptimePattern        string            `json:"uptime_pattern"`         // Regex pattern to extract uptime (default: auto-detect)
-	
-	// SSH/Telnet settings
-	Port                 int               `json:"port"`
-	RestartCommand       string            `json:"restart_command"` // Command to execute
-	SSHHostKeyFile       string            `json:"ssh_host_key_file"` // Optional: Path to SSH host public key file (e.g., "router_hostkey.pub")
-	
+	UptimeCheckEnabled bool   `json:"uptime_check_enabled"` // Enable router uptime checking
+	UptimeCheckURL     string `json:"uptime_check_url"`     // URL to fetch router uptime from
+	UptimePattern      string `json:"uptime_pattern"`       // Regex pattern to extract uptime (default: auto-detect)
+
+	// SSH settings
+	Port           int    `json:"port"`
+	RestartCommand string `json:"restart_command"`   // Command to execute
+	SSHHostKeyFile string `json:"ssh_host_key_file"` // Optional: Path to SSH host public key file (e.g., "router_hostkey.pub")
+
 	// Generic settings
-	TimeoutSeconds       int               `json:"timeout_seconds"`
-	CustomHeaders        map[string]string `json:"custom_headers"`
+	TimeoutSeconds int               `json:"timeout_seconds"`
+	CustomHeaders  map[string]string `json:"custom_headers"`
 }
 
 // loadConfig loads configuration from a JSON file
 func loadConfig(filename string) (Config, error) {
-	var config Config
+	config := Config{
+		PingIntervalSeconds: 30, PingCount: 3, PingTimeoutSeconds: 10, VerificationSiteCount: 3,
+		RestartCooldownMinutes: 15, RestartMaxRetries: 3, RestartRetryDelayMinutes: 10,
+		PowerLossGracePeriodMinutes: 5, PowerLossRestartDelayMinutes: 2,
+		LogLevel: LogLevelInfo,
+	}
 
 	data, err := os.ReadFile(filename)
 	if err != nil {
@@ -119,17 +132,148 @@ func loadConfig(filename string) (Config, error) {
 		return config, fmt.Errorf("failed to parse config file: %v", err)
 	}
 
+	// Older configurations use explicit zero values for these optional settings.
+	// Keep false for log_successful_pings and zero for the power-loss delay.
+	config.StateFilePath = cmp.Or(config.StateFilePath, "./state.json")
+	config.StateSaveIntervalSeconds = cmp.Or(config.StateSaveIntervalSeconds, 30)
+	config.RestartGracePeriodSeconds = cmp.Or(config.RestartGracePeriodSeconds, 60)
+	config.RestartWaitSeconds = cmp.Or(config.RestartWaitSeconds, 180)
+	config.PostRestartPingCount = cmp.Or(config.PostRestartPingCount, 3)
+	config.LogSuccessfulPings = cmp.Or(config.LogSuccessfulPings, new(true))
+	config.DNSCacheTTLMinutes = cmp.Or(config.DNSCacheTTLMinutes, 5)
+	config.Router.TimeoutSeconds = cmp.Or(config.Router.TimeoutSeconds, 30)
+	config.Router.LoginMethod = cmp.Or(config.Router.LoginMethod, "POST")
+	config.Router.RestartMethod = cmp.Or(config.Router.RestartMethod, "POST")
+	config.ClusterLockTimeoutSeconds = cmp.Or(config.ClusterLockTimeoutSeconds, 300)
+	config.ClusterHealthCheckSeconds = cmp.Or(config.ClusterHealthCheckSeconds, 10)
+
+	if config.Router.Type == "ssh" && config.Router.Port == 0 {
+		config.Router.Port = 22
+	}
+	if config.ClusterEnabled {
+		if config.ClusterAPIPort == 0 {
+			config.ClusterAPIPort = 8080
+			if _, port, err := net.SplitHostPort(config.ClusterAPIListen); err == nil {
+				config.ClusterAPIPort, _ = strconv.Atoi(port)
+			}
+		}
+		if config.ClusterAPIListen == "" {
+			config.ClusterAPIListen = net.JoinHostPort("0.0.0.0", strconv.Itoa(config.ClusterAPIPort))
+		}
+		for i, peer := range config.ClusterNodes {
+			config.ClusterNodes[i] = strings.TrimRight(peer, "/")
+		}
+	}
+
+	configPath, err := filepath.Abs(filename)
+	if err != nil {
+		return config, err
+	}
+	statePath, err := filepath.Abs(config.StateFilePath)
+	if err != nil {
+		return config, err
+	}
+	// Relative paths through symlinked directories can name the same file.
+	configInfo, configErr := os.Stat(configPath)
+	stateInfo, stateErr := os.Stat(statePath)
+	if configPath == statePath || (configErr == nil && stateErr == nil && os.SameFile(configInfo, stateInfo)) {
+		return config, fmt.Errorf("state_file_path would overwrite the configuration")
+	}
 	return config, nil
+}
+
+func validHTTPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		return err == nil && n > 0 && n <= 65535
+	}
+	return true
+}
+
+func sameOrigin(first, second *url.URL) bool {
+	port := func(u *url.URL) string {
+		if u.Port() != "" {
+			return u.Port()
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return first.Scheme == second.Scheme && strings.EqualFold(first.Hostname(), second.Hostname()) &&
+		port(first) == port(second)
+}
+
+// Fragments are not sent to routers. Equivalent request URLs can also have
+// different explicit default ports, path escapes, and query parameter order.
+func sameHTTPEndpoint(first, second string) bool {
+	a, errA := url.Parse(first)
+	b, errB := url.Parse(second)
+	if errA != nil || errB != nil || !sameOrigin(a, b) {
+		return false
+	}
+	if path.Clean("/"+a.Path) != path.Clean("/"+b.Path) {
+		return false
+	}
+	return a.RawQuery == b.RawQuery || a.Query().Encode() == b.Query().Encode()
+}
+
+func targetsGETRestart(raw string, router RouterConfig) bool {
+	if !strings.EqualFold(router.RestartMethod, "GET") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && routerEndpoint(u, router.RestartURL)
+}
+
+// Reject malformed targets before bad addresses can look like an outage.
+func validTarget(address string) bool {
+	if net.ParseIP(address) != nil {
+		return true
+	}
+	host := strings.TrimSuffix(address, ".")
+	if len(host) > 253 || strings.Trim(host, "0123456789.") == "" {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ValidateConfig validates the configuration
 func ValidateConfig(config Config) error {
 	errors := make([]string, 0)
 
-	// Validate monitoring settings
-	if config.PingIntervalSeconds <= 0 {
-		errors = append(errors, "ping_interval_seconds must be greater than 0")
+	// Check before multiplication. A wrapped time.Duration can panic in NewTicker
+	// or silently turn a positive cooldown into an immediate retry.
+	checkDuration := func(name string, value int, unit time.Duration) {
+		if int64(value) > (1<<63-1)/int64(unit) {
+			errors = append(errors, name+" exceeds the maximum supported duration")
+		}
 	}
+	checkDuration("ping_interval_seconds", config.PingIntervalSeconds, time.Second)
+	checkDuration("state_save_interval_seconds", config.StateSaveIntervalSeconds, time.Second)
+	checkDuration("restart_grace_period_seconds", config.RestartGracePeriodSeconds, time.Second)
+	checkDuration("restart_wait_seconds", config.RestartWaitSeconds, time.Second)
+	checkDuration("restart_cooldown_minutes", config.RestartCooldownMinutes, time.Minute)
+	checkDuration("restart_retry_delay_minutes", config.RestartRetryDelayMinutes, time.Minute)
+	checkDuration("power_loss_grace_period_minutes", config.PowerLossGracePeriodMinutes, time.Minute)
+	checkDuration("power_loss_restart_delay_minutes", config.PowerLossRestartDelayMinutes, time.Minute)
+	checkDuration("router.timeout_seconds", config.Router.TimeoutSeconds, time.Second)
+
+	// Validate monitoring settings
 	if config.PingIntervalSeconds < 10 {
 		errors = append(errors, "ping_interval_seconds should be at least 10 seconds for stability")
 	}
@@ -147,6 +291,9 @@ func ValidateConfig(config Config) error {
 	}
 
 	// Validate restart settings
+	if config.RestartGracePeriodSeconds < 0 {
+		errors = append(errors, "restart_grace_period_seconds cannot be negative")
+	}
 	if config.RestartCooldownMinutes < 1 {
 		errors = append(errors, "restart_cooldown_minutes must be at least 1")
 	}
@@ -164,18 +311,49 @@ func ValidateConfig(config Config) error {
 	}
 	if config.PostRestartPingCount < 1 {
 		errors = append(errors, "post_restart_ping_count must be at least 1")
+	} else if _, err := pingBatchTimeout(config.PostRestartPingCount, config.PingTimeoutSeconds); err != nil && config.PingTimeoutSeconds > 0 {
+		errors = append(errors, "post_restart_ping_count exceeds the maximum supported ping duration")
 	}
 
 	// Validate cluster settings
 	if config.ClusterEnabled {
-		if config.NodeID == "" {
+		checkDuration("cluster_stagger_seconds", config.ClusterStaggerSeconds, time.Second)
+		checkDuration("cluster_lock_timeout_seconds", config.ClusterLockTimeoutSeconds, time.Second)
+		checkDuration("cluster_health_check_seconds", config.ClusterHealthCheckSeconds, time.Second)
+		if strings.TrimSpace(config.NodeID) == "" {
 			errors = append(errors, "node_id cannot be empty when cluster_enabled is true")
 		}
 		if config.ClusterAPIPort < 1 || config.ClusterAPIPort > 65535 {
 			errors = append(errors, "cluster_api_port must be between 1 and 65535")
 		}
-		if config.ClusterAPIListen == "" {
-			errors = append(errors, "cluster_api_listen cannot be empty when cluster_enabled is true")
+		if _, port, err := net.SplitHostPort(config.ClusterAPIListen); err != nil || port != strconv.Itoa(config.ClusterAPIPort) {
+			errors = append(errors, "cluster_api_listen must include the configured cluster_api_port")
+		}
+		for i, peer := range config.ClusterNodes {
+			duplicate := false
+			for _, prior := range config.ClusterNodes[:i] {
+				if sameHTTPEndpoint(prior, peer) {
+					duplicate = true
+					break
+				}
+			}
+			if !validHTTPURL(peer) || strings.ContainsAny(peer, "?#") || duplicate {
+				errors = append(errors, fmt.Sprintf("cluster_nodes[%d] must be a unique HTTP(S) base URL", i))
+			}
+		}
+		if config.ClusterStaggerSeconds < 0 {
+			errors = append(errors, "cluster_stagger_seconds cannot be negative")
+		}
+		if config.ClusterStaggerSeconds > 0 && len(config.ClusterNodes) > 0 {
+			ids := config.ClusterAllNodeIDs
+			if len(ids) != len(config.ClusterNodes)+1 || !contains(ids, config.NodeID) {
+				errors = append(errors, "cluster_all_node_ids must include this node and all peers when staggering is enabled")
+			}
+			for i, id := range ids {
+				if strings.TrimSpace(id) == "" || contains(ids[:i], id) {
+					errors = append(errors, "cluster_all_node_ids must contain unique nonempty IDs")
+				}
+			}
 		}
 		if config.ClusterLockTimeoutSeconds < 30 {
 			errors = append(errors, "cluster_lock_timeout_seconds should be at least 30 seconds")
@@ -200,7 +378,7 @@ func ValidateConfig(config Config) error {
 	if config.PowerLossRestartDelayMinutes < 0 {
 		errors = append(errors, "power_loss_restart_delay_minutes cannot be negative")
 	}
-	
+
 	// Validate DNS cache TTL
 	if config.DNSCacheTTLMinutes < 0 {
 		errors = append(errors, "dns_cache_ttl_minutes cannot be negative")
@@ -219,48 +397,48 @@ func ValidateConfig(config Config) error {
 	if len(config.Sites) < 2 {
 		errors = append(errors, "at least 2 sites must be configured (one for monitoring, one for verification)")
 	}
-	
+
 	siteNames := make(map[string]bool)
 	siteAddrs := make(map[string]bool)
 	primarySiteCount := 0
-	
+
 	for i, site := range config.Sites {
-		if site.Name == "" {
+		if strings.TrimSpace(site.Name) == "" {
 			errors = append(errors, fmt.Sprintf("sites[%d].name cannot be empty", i))
 		}
 		if siteNames[site.Name] {
 			errors = append(errors, fmt.Sprintf("duplicate site name: %s", site.Name))
 		}
 		siteNames[site.Name] = true
-		
-		if site.Address == "" {
-			errors = append(errors, fmt.Sprintf("sites[%d].address cannot be empty", i))
+
+		if !validTarget(site.Address) {
+			errors = append(errors, fmt.Sprintf("sites[%d].address must be an IP address or hostname", i))
 		}
-		if siteAddrs[site.Address] {
+		addr := strings.ToLower(strings.TrimSuffix(site.Address, "."))
+		if ip := net.ParseIP(site.Address); ip != nil {
+			addr = ip.String()
+		}
+		if siteAddrs[addr] {
 			errors = append(errors, fmt.Sprintf("duplicate site address: %s", site.Address))
 		}
-		siteAddrs[site.Address] = true
-		
+		siteAddrs[addr] = true
+
 		if !site.VerificationOnly {
 			primarySiteCount++
 		}
 	}
-	
+
 	if primarySiteCount < 1 {
 		errors = append(errors, "at least one site must not be verification_only")
 	}
 
 	// Validate router configuration
-	if config.Router.Type == "" {
-		errors = append(errors, "router.type cannot be empty")
+	if config.Router.Type != "generic_http" && config.Router.Type != "ssh" {
+		errors = append(errors, "router.type must be generic_http or ssh (telnet is not implemented)")
 	}
-	validRouterTypes := map[string]bool{"generic_http": true, "telnet": true, "ssh": true}
-	if !validRouterTypes[config.Router.Type] {
-		errors = append(errors, "router.type must be one of: generic_http, telnet, ssh")
-	}
-	
-	if config.Router.Address == "" {
-		errors = append(errors, "router.address cannot be empty")
+
+	if !validTarget(config.Router.Address) {
+		errors = append(errors, "router.address must be an IP address or hostname")
 	}
 	if config.Router.Username == "" {
 		errors = append(errors, "router.username cannot be empty")
@@ -268,31 +446,56 @@ func ValidateConfig(config Config) error {
 	if config.Router.Password == "" {
 		errors = append(errors, "router.password cannot be empty")
 	}
-	
+
 	// Type-specific validation
 	switch config.Router.Type {
 	case "generic_http":
-		if config.Router.LoginURL == "" {
-			errors = append(errors, "router.login_url cannot be empty for generic_http type")
+		r := config.Router
+		if !validHTTPURL(r.LoginURL) || !validHTTPURL(r.RestartURL) {
+			errors = append(errors, "router.login_url and router.restart_url must be absolute HTTP(S) URLs")
 		}
-		if config.Router.RestartURL == "" {
-			errors = append(errors, "router.restart_url cannot be empty for generic_http type")
+		for _, method := range []string{r.LoginMethod, r.RestartMethod} {
+			if !strings.EqualFold(method, "POST") && !strings.EqualFold(method, "GET") {
+				errors = append(errors, "router.login_method and router.restart_method must be POST or GET")
+				break
+			}
 		}
-		if config.Router.LoginMethod == "" {
-			errors = append(errors, "router.login_method cannot be empty for generic_http type (use POST or GET)")
+		if strings.EqualFold(r.LoginMethod, "GET") && targetsGETRestart(r.LoginURL, r) {
+			errors = append(errors, "GET login must use a separate login_url to avoid issuing the restart during authentication")
 		}
-		if config.Router.RestartMethod == "" {
-			errors = append(errors, "router.restart_method cannot be empty for generic_http type (use POST or GET)")
+		if r.CSRFEnabled {
+			if r.CSRFTokenURL != "" && !validHTTPURL(r.CSRFTokenURL) {
+				errors = append(errors, "router.csrf_token_url must be an absolute HTTP(S) URL")
+			}
+			if targetsGETRestart(cmp.Or(r.CSRFTokenURL, r.RestartURL), r) {
+				errors = append(errors, "GET restarts require a separate csrf_token_url to avoid issuing the restart while fetching the token")
+			}
+			if r.CSRFTokenPattern != "" {
+				if re, err := regexp.Compile(r.CSRFTokenPattern); err != nil || re.NumSubexp() == 0 {
+					errors = append(errors, "router.csrf_token_pattern must be a regular expression with a capture group")
+				}
+			}
 		}
-	case "ssh", "telnet":
-		if config.Router.Port <= 0 {
-			errors = append(errors, "router.port must be specified for ssh/telnet type")
+		if r.UptimeCheckEnabled && targetsGETRestart(r.UptimeCheckURL, r) {
+			errors = append(errors, "GET restarts require a separate uptime_check_url to avoid issuing the restart during uptime checks")
+		}
+	case "ssh":
+		if config.Router.Port < 1 || config.Router.Port > 65535 {
+			errors = append(errors, "router.port must be between 1 and 65535 for SSH")
 		}
 		if config.Router.RestartCommand == "" {
-			errors = append(errors, "router.restart_command cannot be empty for ssh/telnet type")
+			errors = append(errors, "router.restart_command cannot be empty for SSH")
 		}
 	}
-	
+
+	if config.Router.UptimeCheckEnabled {
+		if !validHTTPURL(config.Router.UptimeCheckURL) {
+			errors = append(errors, "router.uptime_check_url must be an absolute HTTP(S) URL")
+		}
+		if _, err := regexp.Compile(config.Router.UptimePattern); err != nil {
+			errors = append(errors, "router.uptime_pattern must be a valid pattern")
+		}
+	}
 	if config.Router.TimeoutSeconds <= 0 {
 		errors = append(errors, "router.timeout_seconds must be greater than 0")
 	}
@@ -303,4 +506,3 @@ func ValidateConfig(config Config) error {
 
 	return nil
 }
-

@@ -15,6 +15,7 @@ NC='\033[0m' # No Color
 SERVICE_NAME="restartko"
 SERVICE_USER="restartko"
 INSTALL_DIR="/opt/restartko"
+STATE_DIR="/var/log/restartko"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 
 # Check if this is an update or fresh install
@@ -34,9 +35,13 @@ if [[ $EUID -ne 0 ]]; then
    exit 1
 fi
 
+cd "$(dirname "$0")"
+
+# Keep the installer in sync with dependency toolchain requirements.
+REQUIRED_VERSION=$(awk '$1 == "go" {print $2; exit}' go.mod)
 # Check if Go is installed
 if ! command -v go &> /dev/null; then
-    echo -e "${YELLOW}⚠️  Go is not installed. Please install Go 1.21 or later.${NC}"
+    echo -e "${YELLOW}⚠️  Go is not installed. Please install Go $REQUIRED_VERSION or later.${NC}"
     echo "   Visit: https://golang.org/doc/install"
     exit 1
 fi
@@ -44,152 +49,102 @@ fi
 GO_VERSION=$(go version | awk '{print $3}' | sed 's/go//')
 echo -e "${GREEN}✓ Go version: $GO_VERSION${NC}"
 
-# Check Go version (require 1.21+)
-REQUIRED_VERSION="1.21"
 if [ "$(printf '%s\n' "$REQUIRED_VERSION" "$GO_VERSION" | sort -V | head -n1)" != "$REQUIRED_VERSION" ]; then
-    echo -e "${RED}❌ Go version 1.21 or later is required. Current version: $GO_VERSION${NC}"
+    echo -e "${RED}❌ Go version $REQUIRED_VERSION or later is required. Current version: $GO_VERSION${NC}"
     exit 1
 fi
 
-# Create service user (skip if updating)
-if [ "$UPDATE_MODE" = false ]; then
-    echo -e "${GREEN}👤 Creating service user...${NC}"
-    if ! id "$SERVICE_USER" &>/dev/null; then
-        useradd -r -s /bin/false -d "$INSTALL_DIR" -c "RestartKO Network Monitor" "$SERVICE_USER"
-        echo -e "${GREEN}✅ Service user created: $SERVICE_USER${NC}"
-    else
-        echo -e "${YELLOW}⚠️  Service user already exists: $SERVICE_USER${NC}"
+# Never replace a live configuration with a sample during a failed or partial update.
+if [ "$UPDATE_MODE" = true ] && [ ! -f "$INSTALL_DIR/config.json" ]; then
+    echo "Missing installed config.json. Restore the configuration before updating." >&2
+    exit 1
+fi
+
+if ! id "$SERVICE_USER" &>/dev/null; then
+    useradd -r -U -s /bin/false -d "$INSTALL_DIR" -c "RestartKO Network Monitor" "$SERVICE_USER"
+fi
+mkdir -p "$INSTALL_DIR" "$STATE_DIR"
+chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR" "$STATE_DIR"
+if [ -f "$STATE_DIR/state.json" ]; then
+    chown "$SERVICE_USER:$SERVICE_USER" "$STATE_DIR/state.json"
+    chmod u+rw "$STATE_DIR/state.json"
+fi
+
+if [ ! -f "$INSTALL_DIR/config.json" ]; then
+    CONFIG="config.json"
+    if [ -f config.serbia.json ]; then
+        CONFIG="config.serbia.json"
     fi
-else
-    echo -e "${GREEN}👤 Service user already exists: $SERVICE_USER${NC}"
+    install -m 600 "$CONFIG" "$INSTALL_DIR/config.json"
 fi
-
-# Stop service if updating
-if [ "$UPDATE_MODE" = true ]; then
-    echo -e "${YELLOW}⏹️  Stopping service for update...${NC}"
-    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
-    echo -e "${GREEN}✅ Service stopped${NC}"
-fi
-
-# Save existing config and state to temporary location if updating
-TEMP_CONFIG=""
-TEMP_STATE=""
-if [ "$UPDATE_MODE" = true ] && [ -f "$INSTALL_DIR/config.json" ]; then
-    echo -e "${YELLOW}💾 Preserving existing configuration...${NC}"
-    TEMP_CONFIG=$(mktemp)
-    cp "$INSTALL_DIR/config.json" "$TEMP_CONFIG"
-    echo -e "${GREEN}✅ Configuration preserved${NC}"
-fi
-
-if [ "$UPDATE_MODE" = true ] && [ -f "/var/log/restartko/state.json" ]; then
-    echo -e "${YELLOW}💾 Preserving state file (history)...${NC}"
-    TEMP_STATE=$(mktemp)
-    cp "/var/log/restartko/state.json" "$TEMP_STATE"
-    echo -e "${GREEN}✅ State file preserved${NC}"
-fi
-
-# Create installation directory
-echo -e "${GREEN}📁 Creating installation directory...${NC}"
-mkdir -p "$INSTALL_DIR"
-
-# Create state directory
-echo -e "${GREEN}📁 Creating state directory...${NC}"
-mkdir -p /var/log/restartko
-
-# Copy files to installation directory
-echo -e "${GREEN}📋 Copying service files...${NC}"
-cp *.go "$INSTALL_DIR/" 2>/dev/null || true
-cp go.mod "$INSTALL_DIR/"
-cp go.sum "$INSTALL_DIR/" 2>/dev/null || true
-
-# Copy config file (if not updating)
-if [ "$UPDATE_MODE" = false ]; then
-    if [ -f "config.serbia.json" ]; then
-        echo -e "${GREEN}📋 Using config.serbia.json as default config${NC}"
-        cp config.serbia.json "$INSTALL_DIR/config.json"
-    elif [ -f "config.json" ]; then
-        cp config.json "$INSTALL_DIR/"
-    else
-        echo -e "${RED}❌ No config file found (config.json or config.serbia.json)${NC}"
-        exit 1
-    fi
-fi
-
-# Restore existing config if this was an update
-if [ "$UPDATE_MODE" = true ] && [ -n "$TEMP_CONFIG" ] && [ -f "$TEMP_CONFIG" ]; then
-    cp "$TEMP_CONFIG" "$INSTALL_DIR/config.json"
-    rm -f "$TEMP_CONFIG"
-    echo -e "${GREEN}✅ Existing configuration restored${NC}"
-fi
-
-# Restore existing state file if this was an update
-if [ "$UPDATE_MODE" = true ] && [ -n "$TEMP_STATE" ] && [ -f "$TEMP_STATE" ]; then
-    cp "$TEMP_STATE" "/var/log/restartko/state.json"
-    rm -f "$TEMP_STATE"
-    echo -e "${GREEN}✅ State file (history) restored${NC}"
-fi
-
-# Create one-time backup of original config for fresh installs only
 if [ "$UPDATE_MODE" = false ] && [ ! -f "$INSTALL_DIR/config.json.original" ]; then
-    cp "$INSTALL_DIR/config.json" "$INSTALL_DIR/config.json.original"
-    echo -e "${GREEN}✅ Original configuration backed up to config.json.original${NC}"
+    install -m 600 "$INSTALL_DIR/config.json" "$INSTALL_DIR/config.json.original"
 fi
+chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/config.json"
+chmod 600 "$INSTALL_DIR/config.json"
 
-# Set proper ownership
-chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
-chown -R "$SERVICE_USER:$SERVICE_USER" /var/log/restartko
-
-# Build the service binary
-echo -e "${GREEN}🔨 Building service binary...${NC}"
-cd "$INSTALL_DIR"
-
-# Install dependencies
-echo "Installing Go dependencies..."
-su -s /bin/bash -c "cd $INSTALL_DIR && go mod download" "$SERVICE_USER"
-if [ $? -ne 0 ]; then
-    echo -e "${RED}❌ Failed to download Go dependencies${NC}"
-    exit 1
-fi
-
-# Build the binary with optimizations
-echo "Building restartko binary (optimized)..."
-su -s /bin/bash -c "cd $INSTALL_DIR && go build -ldflags='-s -w' -trimpath -o restartko" "$SERVICE_USER"
-if [ $? -ne 0 ]; then
-    echo -e "${RED}❌ Failed to build binary${NC}"
-    exit 1
-fi
-
-# Make binary executable
-chmod +x restartko
-echo -e "${GREEN}✅ Binary built successfully${NC}"
-
-# Check if raw sockets are enabled in config and grant capability if needed
-echo -e "${GREEN}🔍 Checking configuration...${NC}"
-if [ -f "$INSTALL_DIR/config.json" ]; then
-    USE_RAW=$(grep -o '"use_raw_sockets"[[:space:]]*:[[:space:]]*true' "$INSTALL_DIR/config.json" || true)
-    if [ -n "$USE_RAW" ]; then
-        echo -e "${GREEN}🔐 Raw sockets enabled in config, granting CAP_NET_RAW capability...${NC}"
-        setcap cap_net_raw+ep restartko
-        if [ $? -eq 0 ]; then
-            echo -e "${GREEN}✅ CAP_NET_RAW capability granted${NC}"
-            if getcap restartko | grep -q cap_net_raw; then
-                echo -e "${GREEN}✅ Capability verified${NC}"
-            fi
-        else
-            echo -e "${YELLOW}⚠️  Failed to set capability. Install 'libcap' package.${NC}"
-            echo -e "${YELLOW}   Service will fall back to unprivileged mode.${NC}"
+# Build in isolation so stale .go files cannot leak into the new binary.
+# Keep the previous service running through dependency, build, and config checks.
+STAGE=$(mktemp -d "$INSTALL_DIR.install.XXXXXXXX")
+ROLLBACK=false
+WAS_ACTIVE=false
+cleanup() {
+    local status=$?
+    if [ "$ROLLBACK" = true ]; then
+        echo "Update failed. Restoring the previous service." >&2
+        if ! restore_service; then
+            echo "Rollback incomplete. Previous files retained in $STAGE." >&2
+            exit 1
         fi
-    else
-        echo -e "${GREEN}ℹ️  Raw sockets disabled in config (using unprivileged mode)${NC}"
-        echo -e "${GREEN}   To enable: Set use_raw_sockets: true in config.json${NC}"
     fi
-else
-    echo -e "${YELLOW}⚠️  Config file not found, skipping capability grant${NC}"
-fi
+    rm -rf -- "$STAGE"
+    exit "$status"
+}
+restore_service() {
+    if [ "$WAS_ACTIVE" = true ]; then
+        systemctl stop "$SERVICE_NAME" || return 1
+    fi
+    for file in restartko wait-for-network.sh; do
+        if [ -f "$STAGE/previous/$file" ]; then
+            mv -f "$STAGE/previous/$file" "$INSTALL_DIR/$file" || return 1
+        fi
+    done
+    cp -a "$STAGE/previous/service" "$SERVICE_FILE" || return 1
+    systemctl daemon-reload || return 1
+    if [ "$WAS_ACTIVE" = true ]; then
+        systemctl start "$SERVICE_NAME" || return 1
+    fi
+}
+trap cleanup EXIT
+chmod 711 "$STAGE"
+mkdir "$STAGE/build"
+cp ./*.go go.mod go.sum "$STAGE/build/"
+chown -R "$SERVICE_USER:$SERVICE_USER" "$STAGE/build"
+
+echo "Building restartko binary..."
+(
+    cd "$STAGE/build"
+    su -s /bin/bash -c "go mod download && go build -ldflags='-s -w' -trimpath -o restartko" "$SERVICE_USER"
+)
+
+cd "$INSTALL_DIR"
+USE_RAW=$(su -s /bin/bash -c "'$STAGE/build/restartko' -check-config" "$SERVICE_USER")
+NO_NEW_PRIVILEGES=true
+case "$USE_RAW" in
+    true)
+        if ! setcap cap_net_raw+ep "$STAGE/build/restartko"; then
+            echo "Failed to grant CAP_NET_RAW. Install setcap or disable use_raw_sockets." >&2
+            exit 1
+        fi
+        NO_NEW_PRIVILEGES=false
+        ;;
+    false) ;;
+    *) echo "Unexpected configuration check output" >&2; exit 1 ;;
+esac
 
 # Create network wait script
 echo -e "${GREEN}📡 Creating network wait script...${NC}"
-cat > "$INSTALL_DIR/wait-for-network.sh" << 'WAITSCRIPT'
+cat > "$STAGE/wait-for-network.sh" << 'WAITSCRIPT'
 #!/bin/bash
 # Wait for network to be ready
 MAX_WAIT=60
@@ -213,22 +168,11 @@ echo "⚠️  Timeout waiting for network, proceeding anyway (service will auto-
 exit 0
 WAITSCRIPT
 
-chmod +x "$INSTALL_DIR/wait-for-network.sh"
-chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/wait-for-network.sh"
-
-# Check if raw sockets are enabled for NoNewPrivileges setting
-NO_NEW_PRIVILEGES="true"
-if [ -f "$INSTALL_DIR/config.json" ]; then
-    USE_RAW_SOCKETS=$(grep -o '"use_raw_sockets"[[:space:]]*:[[:space:]]*true' "$INSTALL_DIR/config.json" || true)
-    if [ -n "$USE_RAW_SOCKETS" ]; then
-        NO_NEW_PRIVILEGES="false"
-        echo -e "${GREEN}ℹ️  Raw sockets enabled - setting NoNewPrivileges=false for capabilities${NC}"
-    fi
-fi
+chmod 755 "$STAGE/wait-for-network.sh"
 
 # Create systemd service file
 echo -e "${GREEN}⚙️  Creating systemd service...${NC}"
-cat > "$SERVICE_FILE" << EOF
+cat > "$STAGE/service" << EOF
 [Unit]
 Description=RestartKO Network Monitor
 Documentation=https://github.com/cujanovic/restartko
@@ -259,7 +203,7 @@ NoNewPrivileges=$NO_NEW_PRIVILEGES
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/log/restartko
+ReadWritePaths=$STATE_DIR
 
 # Resource limits
 LimitNOFILE=65536
@@ -269,61 +213,43 @@ MemoryMax=256M
 WantedBy=multi-user.target
 EOF
 
-# Reload systemd and enable service
-echo -e "${GREEN}🔄 Reloading systemd and enabling service...${NC}"
-systemctl daemon-reload
-if [ $? -ne 0 ]; then
-    echo -e "${RED}❌ Failed to reload systemd${NC}"
-    exit 1
-fi
-
-systemctl enable "$SERVICE_NAME"
-if [ $? -ne 0 ]; then
-    echo -e "${RED}❌ Failed to enable service${NC}"
-    exit 1
-fi
-
-echo -e "${GREEN}✅ Service installed and enabled${NC}"
-
-echo ""
-echo -e "${YELLOW}DEBUG: UPDATE_MODE=${UPDATE_MODE}${NC}"
+# Restore the prior binary and unit if the new version fails to start.
 if [ "$UPDATE_MODE" = true ]; then
-    echo -e "${GREEN}🎉 Update completed successfully!${NC}"
-    echo "================================================"
-    echo -e "${GREEN}What was updated:${NC}"
-    echo "  • Service binary rebuilt with latest code"
-    echo "  • Dependencies updated (go.mod, go.sum)"
-    echo "  • Configuration preserved (your settings kept)"
-    echo "  • State/history preserved"
-    echo ""
-    echo -e "${YELLOW}🔄 Restarting service...${NC}"
-    systemctl start "$SERVICE_NAME"
-    RESTART_STATUS=$?
-    
-    if [ $RESTART_STATUS -ne 0 ]; then
-        echo -e "${RED}❌ Failed to start service (exit code: $RESTART_STATUS)${NC}"
-        echo -e "${YELLOW}Checking status...${NC}"
-        systemctl status "$SERVICE_NAME" --no-pager || true
-        echo ""
-        echo -e "${RED}Check logs with:${NC}"
-        echo "  sudo journalctl -u $SERVICE_NAME -n 50"
-        exit 1
-    fi
-    
-    echo -e "${GREEN}⏳ Waiting for service to start...${NC}"
-    sleep 3
-    
+    mkdir -m 700 "$STAGE/previous"
+    cp -a "$SERVICE_FILE" "$STAGE/previous/service"
+    for file in restartko wait-for-network.sh; do
+        if [ -f "$file" ]; then
+            cp -a "$file" "$STAGE/previous/$file"
+        fi
+    done
     if systemctl is-active --quiet "$SERVICE_NAME"; then
-        echo -e "${GREEN}✅ Service restarted successfully!${NC}"
-        echo ""
-        echo -e "${GREEN}📊 Current status:${NC}"
-        systemctl status "$SERVICE_NAME" --no-pager -l | head -20 || true
-    else
-        echo -e "${RED}❌ Service is not active. Check logs:${NC}"
-        echo "  sudo journalctl -u $SERVICE_NAME -n 50"
+        WAS_ACTIVE=true
+        systemctl stop "$SERVICE_NAME"
+    elif [ "$?" -ne 3 ]; then
+        echo "Cannot determine the previous service status. Update aborted." >&2
         exit 1
     fi
+    ROLLBACK=true
+fi
+
+mv -f "$STAGE/build/restartko" "$INSTALL_DIR/restartko"
+mv -f "$STAGE/wait-for-network.sh" "$INSTALL_DIR/wait-for-network.sh"
+install -m 644 "$STAGE/service" "$SERVICE_FILE"
+systemctl daemon-reload
+
+if [ "$UPDATE_MODE" = true ]; then
+    if [ "$WAS_ACTIVE" = true ]; then
+        systemctl start "$SERVICE_NAME"
+        sleep 3
+        systemctl is-active --quiet "$SERVICE_NAME"
+        echo "Service restarted successfully."
+    else
+        echo "The service was stopped before the update and remains stopped."
+    fi
+    ROLLBACK=false
+    echo "Update completed. Existing configuration and history preserved."
 else
+    systemctl enable "$SERVICE_NAME"
     echo -e "${GREEN}🎉 Installation completed successfully!${NC}"
     echo "================================================"
     echo -e "${GREEN}Service Details:${NC}"
@@ -331,7 +257,7 @@ else
     echo "  • Install Directory: $INSTALL_DIR"
     echo "  • Service User: $SERVICE_USER"
     echo "  • Config File: $INSTALL_DIR/config.json"
-    echo "  • State File: /var/log/restartko/state.json"
+    echo "  • State File: $STATE_DIR/state.json"
     echo ""
     echo -e "${YELLOW}⚠️  Next Steps:${NC}"
     echo "  1. Update router password in: $INSTALL_DIR/config.json"
@@ -348,7 +274,9 @@ echo "  • View logs:        sudo journalctl -u $SERVICE_NAME -f"
 echo ""
 echo -e "${GREEN}📝 Configuration:${NC}"
 echo "  • Edit config:      sudo nano $INSTALL_DIR/config.json"
-echo "  • Original backup:  $INSTALL_DIR/config.json.original"
+if [ -f "$INSTALL_DIR/config.json.original" ]; then
+    echo "  • Original backup:  $INSTALL_DIR/config.json.original"
+fi
 echo ""
 if [ "$UPDATE_MODE" = true ]; then
     echo -e "${GREEN}🔄 To update again in the future:${NC}"

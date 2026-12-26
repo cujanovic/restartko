@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ type DNSCacheEntry struct {
 type DNSCache struct {
 	entries map[string]*DNSCacheEntry // key: hostname
 	ttl     time.Duration
+	lookup  func(context.Context, string, string) ([]net.IP, error)
 	mu      sync.RWMutex
 }
 
@@ -29,57 +31,47 @@ func NewDNSCache(ttl time.Duration) *DNSCache {
 	return &DNSCache{
 		entries: make(map[string]*DNSCacheEntry),
 		ttl:     ttl,
+		lookup:  net.DefaultResolver.LookupIP,
 	}
 }
 
 // Resolve resolves a hostname to IP, using cache if available and valid
 // Returns the resolved IP, whether IP changed, and any error
 func (dc *DNSCache) Resolve(address string) (string, bool, error) {
+	return dc.resolve(context.Background(), address)
+}
+
+func (dc *DNSCache) resolve(ctx context.Context, address string) (string, bool, error) {
+	if ctx.Err() != nil {
+		return "", false, ctx.Err()
+	}
 	// Check if it's already an IP address
 	if net.ParseIP(address) != nil {
 		// It's an IP, no DNS needed
 		return address, false, nil
 	}
 
-	// Check cache
 	dc.mu.RLock()
-	if entry, exists := dc.entries[address]; exists {
-		now := time.Now()
-		
-		// If cache is still valid, use it
-		if now.Before(entry.ExpiresAt) {
-			dc.mu.RUnlock()
-			LogDebug("DNS cache hit for %s -> %s", address, entry.ResolvedIP)
-			return entry.ResolvedIP, false, nil
-		}
+	previous := dc.entries[address]
+	if previous != nil && time.Now().Before(previous.ExpiresAt) {
+		dc.mu.RUnlock()
+		return previous.ResolvedIP, false, nil
 	}
 	dc.mu.RUnlock()
 
-	// Need to resolve DNS
-	LogDebug("Resolving DNS for %s...", address)
-	ips, err := net.LookupIP(address)
+	ips, err := dc.lookup(ctx, "ip", address)
+	if ctx.Err() == context.Canceled {
+		return "", false, ctx.Err()
+	}
+	if err == nil && len(ips) == 0 {
+		err = &net.DNSError{Err: "no IP addresses found", Name: address, IsNotFound: true}
+	}
 	if err != nil {
-		// If we have an expired cache entry, use it as fallback
-		dc.mu.RLock()
-		entry, exists := dc.entries[address]
-		dc.mu.RUnlock()
-		if exists {
-			LogWarn("DNS lookup failed for %s, using cached IP %s: %v", address, entry.ResolvedIP, err)
-			return entry.ResolvedIP, false, err
+		if cached := dc.GetCachedIP(address); cached != "" {
+			LogWarn("DNS lookup failed for %s, using cached IP %s: %v", address, cached, err)
+			return cached, false, nil
 		}
 		return "", false, err
-	}
-
-	if len(ips) == 0 {
-		// No IPs resolved, use cache fallback if available
-		dc.mu.RLock()
-		entry, exists := dc.entries[address]
-		dc.mu.RUnlock()
-		if exists {
-			LogWarn("No IPs resolved for %s, using cached IP %s", address, entry.ResolvedIP)
-			return entry.ResolvedIP, false, nil
-		}
-		return "", false, &net.DNSError{Err: "no IP addresses found", Name: address, IsNotFound: true}
 	}
 
 	// Use first IPv4 address (prefer IPv4 for ICMP ping compatibility)
@@ -90,26 +82,21 @@ func (dc *DNSCache) Resolve(address string) (string, bool, error) {
 			break
 		}
 	}
-	
+
 	// If no IPv4, use first IPv6
 	if resolvedIP == "" {
 		resolvedIP = ips[0].String()
 	}
 
-	// Check if IP changed (for DDNS detection)
-	dc.mu.RLock()
-	entry, exists := dc.entries[address]
-	dc.mu.RUnlock()
-	
-	ipChanged := false
-	if exists && entry.ResolvedIP != resolvedIP {
-		ipChanged = true
-		LogInfo("🔄 DDNS IP changed for %s: %s → %s", address, entry.ResolvedIP, resolvedIP)
-	}
-
-	// Update cache
+	// Another monitor may have refreshed this entry while the lookup ran.
+	// An older response must not overwrite a newer successful refresh.
 	now := time.Now()
 	dc.mu.Lock()
+	if current := dc.entries[address]; current != nil && current != previous && now.Before(current.ExpiresAt) {
+		dc.mu.Unlock()
+		return current.ResolvedIP, false, nil
+	}
+	ipChanged := previous != nil && previous.ResolvedIP != resolvedIP
 	dc.entries[address] = &DNSCacheEntry{
 		ResolvedIP:  resolvedIP,
 		OriginalDNS: address,
@@ -117,7 +104,10 @@ func (dc *DNSCache) Resolve(address string) (string, bool, error) {
 		ExpiresAt:   now.Add(dc.ttl),
 	}
 	dc.mu.Unlock()
-	
+
+	if ipChanged {
+		LogInfo("DNS IP changed for %s: %s → %s", address, previous.ResolvedIP, resolvedIP)
+	}
 	LogDebug("📝 DNS cached: %s → %s (TTL: %v)", address, resolvedIP, dc.ttl)
 
 	return resolvedIP, ipChanged, nil
@@ -127,7 +117,7 @@ func (dc *DNSCache) Resolve(address string) (string, bool, error) {
 func (dc *DNSCache) GetCachedIP(address string) string {
 	dc.mu.RLock()
 	defer dc.mu.RUnlock()
-	
+
 	if entry, exists := dc.entries[address]; exists {
 		return entry.ResolvedIP
 	}
@@ -138,7 +128,7 @@ func (dc *DNSCache) GetCachedIP(address string) string {
 func (dc *DNSCache) InvalidateCache(address string) {
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
-	
+
 	if entry, exists := dc.entries[address]; exists {
 		entry.ExpiresAt = time.Now().Add(-1 * time.Minute) // Expire it
 		LogDebug("🗑️  DNS cache invalidated for %s", address)
@@ -149,17 +139,17 @@ func (dc *DNSCache) InvalidateCache(address string) {
 func (dc *DNSCache) CleanupExpired() {
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
-	
+
 	now := time.Now()
 	removed := 0
-	
+
 	for addr, entry := range dc.entries {
 		if now.After(entry.ExpiresAt) {
 			delete(dc.entries, addr)
 			removed++
 		}
 	}
-	
+
 	if removed > 0 {
 		LogDebug("🧹 Cleaned up %d expired DNS cache entries", removed)
 	}
@@ -169,14 +159,14 @@ func (dc *DNSCache) CleanupExpired() {
 func (dc *DNSCache) GetCacheStats() map[string]interface{} {
 	dc.mu.RLock()
 	defer dc.mu.RUnlock()
-	
+
 	stats := make(map[string]interface{})
 	stats["total_entries"] = len(dc.entries)
 	stats["ttl_minutes"] = dc.ttl.Minutes()
-	
+
 	entries := make([]map[string]interface{}, 0)
 	now := time.Now()
-	
+
 	for _, entry := range dc.entries {
 		entryInfo := map[string]interface{}{
 			"hostname":       entry.OriginalDNS,
@@ -186,8 +176,7 @@ func (dc *DNSCache) GetCacheStats() map[string]interface{} {
 		}
 		entries = append(entries, entryInfo)
 	}
-	
+
 	stats["entries"] = entries
 	return stats
 }
-

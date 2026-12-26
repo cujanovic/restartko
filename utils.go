@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"strings"
 	"time"
 )
 
@@ -10,7 +11,7 @@ var logLevel = LogLevelInfo
 
 // SetLogLevel sets the global log level
 func SetLogLevel(level string) {
-	logLevel = level
+	logLevel = strings.ToLower(level)
 }
 
 // LogDebug logs a debug message
@@ -147,4 +148,3 @@ func getSiteDisplayName(site Site) string {
 	}
 	return site.Address
 }
-

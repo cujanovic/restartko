@@ -6,7 +6,9 @@ restartko
 # State and data files
 state.json
 state.json.tmp
+state.json.tmp-*
 state.json.corrupted
+state.json.corrupted.*
 state.json.backup
 
 # IDE

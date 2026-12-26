@@ -4,12 +4,9 @@
 package main
 
 import (
-	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
-	"net/http"
-	"net/http/cookiejar"
 	"os"
 	"os/signal"
 	"syscall"
@@ -20,13 +17,40 @@ func main() {
 	// Parse command line flags
 	configFile := flag.String("config", "config.json", "Path to configuration file")
 	testPing := flag.String("test-ping", "", "Test ping a specific site address")
+	checkConfig := flag.Bool("check-config", false, "Validate configuration offline and print the effective use_raw_sockets value")
 	testRouter := flag.Bool("test-router", false, "Test router restart (dry-run)")
 	showStatus := flag.Bool("status", false, "Show current status from state file")
 	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatal("Unexpected positional arguments. Use -h to list options.")
+	}
+	var pingRequested, configSpecified bool
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "test-ping":
+			pingRequested = true
+		case "config":
+			configSpecified = true
+		}
+	})
+	if pingRequested && !validTarget(*testPing) {
+		log.Fatal("-test-ping requires an IP address or hostname")
+	}
 
-	// Handle test modes
-	if *testPing != "" {
-		handleTestPing(*testPing)
+	// A validation-only invocation must never run a network operation.
+	modes := 0
+	for _, enabled := range []bool{*checkConfig, pingRequested, *testRouter, *showStatus} {
+		if enabled {
+			modes++
+		}
+	}
+	if modes > 1 {
+		log.Fatal("Choose only one of -check-config, -test-ping, -test-router or -status")
+	}
+
+	// Standalone ping must also work in a directory without a config file.
+	if pingRequested && !configSpecified {
+		handleTestPing(*testPing, Config{PingCount: 4, PingTimeoutSeconds: 10})
 		return
 	}
 
@@ -49,59 +73,18 @@ func main() {
 	// Set log level
 	SetLogLevel(config.LogLevel)
 
-	// Set defaults for optional fields
-	if config.StateFilePath == "" {
-		config.StateFilePath = "./state.json"
-	}
-	if config.StateSaveIntervalSeconds <= 0 {
-		config.StateSaveIntervalSeconds = 30
-	}
-	if config.RestartGracePeriodSeconds <= 0 {
-		config.RestartGracePeriodSeconds = 60
-	}
-	if config.RestartWaitSeconds <= 0 {
-		config.RestartWaitSeconds = 180
-	}
-	// Default log_successful_pings to true for backwards compatibility
-	if config.LogSuccessfulPings == nil {
-		trueVal := true
-		config.LogSuccessfulPings = &trueVal
-	}
-	if config.PostRestartPingCount <= 0 {
-		config.PostRestartPingCount = 3
-	}
-	if config.Router.TimeoutSeconds <= 0 {
-		config.Router.TimeoutSeconds = 30
-	}
-	if config.ClusterLockTimeoutSeconds <= 0 {
-		config.ClusterLockTimeoutSeconds = 300 // 5 minutes default
-	}
-	if config.ClusterHealthCheckSeconds <= 0 {
-		config.ClusterHealthCheckSeconds = 10
-	}
-	
-	// Router type-specific defaults
-	switch config.Router.Type {
-	case "generic_http":
-		if config.Router.LoginMethod == "" {
-			config.Router.LoginMethod = "POST"
-		}
-		if config.Router.RestartMethod == "" {
-			config.Router.RestartMethod = "POST"
-		}
-	case "ssh":
-		if config.Router.Port <= 0 {
-			config.Router.Port = 22 // Default SSH port
-		}
-	case "telnet":
-		if config.Router.Port <= 0 {
-			config.Router.Port = 23 // Default Telnet port
-		}
-	}
-
 	// Validate configuration
 	if err := ValidateConfig(config); err != nil {
-		log.Fatalf("❌ Configuration validation failed:\n%v", err)
+		log.Fatalf("❌ %v", err)
+	}
+
+	if *checkConfig {
+		fmt.Println(config.UseRawSockets)
+		return
+	}
+	if pingRequested {
+		handleTestPing(*testPing, config)
+		return
 	}
 
 	LogInfo("✅ Configuration loaded and validated successfully")
@@ -117,25 +100,23 @@ func main() {
 	// Load or initialize state
 	state, err := LoadState(config.StateFilePath)
 	if err != nil {
-		LogWarn("Failed to load previous state: %v", err)
-		LogInfo("Starting with fresh state")
-		state = NewServiceState()
+		log.Fatalf("Cannot load restart history safely: %v", err)
 	}
 
-	// Initialize state for new sites
+	// Reconcile the saved state with the current configuration before starting workers.
+	sites := make(map[string]*SiteState, len(config.Sites))
 	for _, site := range config.Sites {
-		if _, exists := state.SiteStates[site.Address]; !exists {
-			state.SiteStates[site.Address] = &SiteState{
-				Name:         site.Name,
-				Address:      site.Address,
-			}
+		saved := state.SiteStates[site.Address]
+		if saved == nil {
+			saved = &SiteState{}
 		}
+		saved.Name, saved.Address = site.Name, site.Address
+		sites[site.Address] = saved
 	}
-
-	// Update service start time
-	state.mu.Lock()
+	state.SiteStates = sites
 	state.ServiceStartTime = time.Now()
-	state.mu.Unlock()
+	state.PowerLossSuspected = false
+	state.PowerLossDetectedAt = time.Time{}
 
 	// Create monitor
 	monitor := NewMonitor(config, state)
@@ -149,21 +130,7 @@ func main() {
 		LogInfo("📡 Shutdown signal received...")
 		LogInfo("👋 Shutting down gracefully...")
 
-		// Save final state
-		LogInfo("💾 Saving final state...")
-		if err := SaveState(state, config.StateFilePath); err != nil {
-			LogError("⚠️  Failed to save final state: %v", err)
-		} else {
-			LogInfo("✅ Final state saved successfully")
-		}
-
-		// Stop monitor
-		if err := monitor.Stop(); err != nil {
-			LogError("Error stopping monitor: %v", err)
-		}
-
-		LogInfo("✅ Shutdown complete")
-		os.Exit(0)
+		monitor.Stop()
 	}()
 
 	// Start the monitor
@@ -173,7 +140,7 @@ func main() {
 }
 
 // handleTestPing tests pinging a specific site
-func handleTestPing(address string) {
+func handleTestPing(address string, config Config) {
 	fmt.Printf("🏓 Testing ping to: %s\n", address)
 	fmt.Println("═══════════════════════════════════════")
 
@@ -182,10 +149,10 @@ func handleTestPing(address string) {
 		Address: address,
 	}
 
-	result := PingSite(site, 4, 10)
+	result := PingSiteWithDNS(site, config.PingCount, config.PingTimeoutSeconds, nil, config.UseRawSockets)
 
 	fmt.Printf("\nResults:\n")
-	fmt.Printf("  Success: %v\n", result.Success)
+	fmt.Printf("  Success: %v\n", result.reachable())
 	fmt.Printf("  Latency: %.2f ms\n", result.Latency)
 	fmt.Printf("  Packet Loss: %d%%\n", result.PacketLoss)
 
@@ -193,10 +160,11 @@ func handleTestPing(address string) {
 		fmt.Printf("  Error: %v\n", result.Error)
 	}
 
-	if result.Success {
+	if result.reachable() {
 		fmt.Println("\n✅ Ping successful!")
 	} else {
 		fmt.Println("\n❌ Ping failed!")
+		os.Exit(1)
 	}
 }
 
@@ -213,17 +181,11 @@ func handleTestRouter(config Config) {
 	if config.Router.Type == "generic_http" {
 		fmt.Println("Testing HTTP login...")
 
-		// Create a test HTTP client
-		jar, _ := cookiejar.New(nil)
-		client := &http.Client{
-			Jar:     jar,
-			Timeout: time.Duration(config.Router.TimeoutSeconds) * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{
-					InsecureSkipVerify: !config.Router.VerifySSL,
-				},
-			},
+		client, err := newRouterHTTPClient(config.Router)
+		if err != nil {
+			log.Fatal(err)
 		}
+		defer client.CloseIdleConnections()
 
 		if err := loginRouterHTTP(client, config.Router); err != nil {
 			fmt.Printf("❌ Login test FAILED: %v\n", err)
@@ -233,9 +195,12 @@ func handleTestRouter(config Config) {
 		fmt.Println("✅ Login test PASSED!")
 		fmt.Println("\nRouter configuration appears to be correct.")
 		fmt.Println("You can now run the service in normal mode.")
-	} else {
-		fmt.Printf("⚠️  Test mode not implemented for router type: %s\n", config.Router.Type)
-		fmt.Println("The service will attempt to use this configuration when needed.")
+	} else if config.Router.Type == "ssh" {
+		if err := connectRouterSSH(config.Router, nil); err != nil {
+			fmt.Printf("❌ SSH login test FAILED: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("✅ SSH login test PASSED!")
 	}
 }
 
@@ -246,11 +211,7 @@ func handleShowStatus(configFile string) {
 		log.Fatalf("❌ Failed to load configuration: %v", err)
 	}
 
-	if config.StateFilePath == "" {
-		config.StateFilePath = "./state.json"
-	}
-
-	state, err := LoadState(config.StateFilePath)
+	state, err := readState(config.StateFilePath, false)
 	if err != nil {
 		log.Fatalf("❌ Failed to load state: %v", err)
 	}
@@ -258,16 +219,29 @@ func handleShowStatus(configFile string) {
 	fmt.Println("📊 RestartKO Status")
 	fmt.Println("═══════════════════════════════════════════════")
 	fmt.Printf("\nService:\n")
-	fmt.Printf("  Uptime: %s\n", formatDuration(time.Since(state.ServiceStartTime)))
+	if !state.ServiceStartTime.IsZero() {
+		if state.LastShutdownTime.After(state.ServiceStartTime) {
+			fmt.Printf("  Stopped at: %s\n", formatTimestamp(state.LastShutdownTime))
+		} else if !state.LastSaveTime.Before(state.ServiceStartTime) {
+			fmt.Printf("  Uptime at last save: %s\n", formatDuration(state.LastSaveTime.Sub(state.ServiceStartTime)))
+		}
+	}
+	fmt.Printf("  Last save: %s\n", formatTimestamp(state.LastSaveTime))
 	fmt.Printf("  Total Restarts: %d\n", state.TotalRestarts)
 	fmt.Printf("  Last Restart: %s\n", formatTimestamp(state.LastSuccessfulRestart))
 	fmt.Printf("  Consecutive Failures: %d\n", state.ConsecutiveRestartFails)
+
+	if state.PendingRestart != nil {
+		fmt.Printf("  Unverified attempt started at: %s\n", formatTimestamp(state.PendingRestart.Timestamp))
+	} else if state.NextRetryAt.After(time.Now()) {
+		fmt.Printf("  Earliest retry: %s\n", formatTimestamp(state.NextRetryAt))
+	}
 
 	if state.PowerLossSuspected {
 		fmt.Printf("  Power Loss: SUSPECTED (at %s)\n", formatTimestamp(state.PowerLossDetectedAt))
 	}
 
-	if state.ClusterLock != nil && state.ClusterLock.IsLocked {
+	if state.ClusterLock.active(time.Now()) {
 		fmt.Printf("\nCluster Lock:\n")
 		fmt.Printf("  Locked: YES\n")
 		fmt.Printf("  Locked By: %s\n", state.ClusterLock.LockedBy)
@@ -277,13 +251,15 @@ func handleShowStatus(configFile string) {
 	fmt.Printf("\nSites (%d):\n", len(state.SiteStates))
 	for addr, siteState := range state.SiteStates {
 		status := "UP"
-		if siteState.IsDown {
+		if siteState.LastCheckTime.IsZero() {
+			status = "UNKNOWN"
+		} else if siteState.IsDown {
 			status = "DOWN"
 		}
 
 		fmt.Printf("  [%s] %s (%s)\n", status, siteState.Name, addr)
-		
-		if siteState.IsDown {
+
+		if siteState.IsDown && !siteState.DownSince.IsZero() {
 			fmt.Printf("      Down Since: %s (%s)\n",
 				formatTimestamp(siteState.DownSince),
 				formatDuration(time.Since(siteState.DownSince)))
@@ -296,7 +272,7 @@ func handleShowStatus(configFile string) {
 		for i := len(recentRestarts) - 1; i >= 0; i-- {
 			r := recentRestarts[i]
 			status := "✓"
-			if !r.Success {
+			if !r.Success || !r.VerificationOK {
 				status = "✗"
 			}
 			fmt.Printf("  %s %s - %s (duration: %s, verified: %v)\n",
@@ -310,4 +286,3 @@ func handleShowStatus(configFile string) {
 
 	fmt.Println()
 }
-

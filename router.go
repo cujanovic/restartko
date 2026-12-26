@@ -2,29 +2,30 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
-// Global circuit breaker for router HTTP calls
-var routerCircuitBreaker = &CircuitBreaker{
-	state:             CircuitClosed,
-	maxFailures:       3,
-	resetTimeout:      30 * time.Second,
-	halfOpenSuccesses: 2,
-}
+// A broken optional status page must not block restart requests.
+var routerCircuitBreaker = NewCircuitBreaker()
+var uptimeCircuitBreaker = NewCircuitBreaker()
 
 // NewCircuitBreaker creates a new circuit breaker with default settings
 func NewCircuitBreaker() *CircuitBreaker {
@@ -40,7 +41,7 @@ func NewCircuitBreaker() *CircuitBreaker {
 func (cb *CircuitBreaker) CanExecute() bool {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	
+
 	switch cb.state {
 	case CircuitClosed:
 		return true
@@ -64,7 +65,7 @@ func (cb *CircuitBreaker) CanExecute() bool {
 func (cb *CircuitBreaker) RecordSuccess() {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	
+
 	switch cb.state {
 	case CircuitHalfOpen:
 		cb.successes++
@@ -84,10 +85,10 @@ func (cb *CircuitBreaker) RecordSuccess() {
 func (cb *CircuitBreaker) RecordFailure() {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	
+
 	cb.failures++
 	cb.lastFailure = time.Now()
-	
+
 	switch cb.state {
 	case CircuitClosed:
 		if cb.failures >= cb.maxFailures {
@@ -107,7 +108,7 @@ func (cb *CircuitBreaker) RecordFailure() {
 func (cb *CircuitBreaker) GetState() string {
 	cb.mu.RLock()
 	defer cb.mu.RUnlock()
-	
+
 	switch cb.state {
 	case CircuitClosed:
 		return "closed"
@@ -119,8 +120,20 @@ func (cb *CircuitBreaker) GetState() string {
 	return "unknown"
 }
 
+// Only cancellations before command dispatch can safely undo a reserved
+// attempt. A disconnect after dispatch may mean the reboot actually started.
+var errRestartNotSent = errors.New("router restart canceled before dispatch")
+
 // RestartRouter restarts the router based on configuration
 func RestartRouter(config RouterConfig) RestartResult {
+	return restartRouter(config, func() bool { return true })
+}
+
+func restartRouter(config RouterConfig, canSend func() bool) RestartResult {
+	return restartRouterContext(context.Background(), config, canSend)
+}
+
+func restartRouterContext(ctx context.Context, config RouterConfig, canSend func() bool) RestartResult {
 	startTime := time.Now()
 	result := RestartResult{
 		Started: startTime,
@@ -128,12 +141,17 @@ func RestartRouter(config RouterConfig) RestartResult {
 
 	LogInfo("🔄 Starting router restart (type: %s, address: %s)", config.Type, config.Address)
 
+	dispatched := false
+	startCommand := func() bool {
+		dispatched = ctx.Err() == nil && canSend()
+		return dispatched
+	}
 	var err error
 	switch config.Type {
 	case "generic_http":
-		err = restartRouterHTTP(config)
+		err = runHTTPRestart(ctx, config, canSend, startCommand)
 	case "ssh":
-		err = restartRouterSSH(config)
+		err = connectRouterSSHContext(ctx, config, startCommand)
 	case "telnet":
 		err = restartRouterTelnet(config)
 	default:
@@ -144,6 +162,12 @@ func RestartRouter(config RouterConfig) RestartResult {
 	result.Duration = result.Completed.Sub(result.Started)
 
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+			if !dispatched {
+				err = fmt.Errorf("%w: %w", errRestartNotSent, err)
+			}
+		}
 		result.Success = false
 		result.Error = err
 		result.Message = fmt.Sprintf("Failed to restart router: %v", err)
@@ -157,118 +181,227 @@ func RestartRouter(config RouterConfig) RestartResult {
 	return result
 }
 
-// restartRouterHTTP restarts router via HTTP interface
-func restartRouterHTTP(config RouterConfig) error {
-	// Check circuit breaker before attempting
-	if !routerCircuitBreaker.CanExecute() {
-		return fmt.Errorf("circuit breaker open - router HTTP calls temporarily disabled (state: %s)", 
-			routerCircuitBreaker.GetState())
-	}
-
-	// Create HTTP client with cookie jar for session management
+func newRouterHTTPClient(config RouterConfig) (*http.Client, error) {
 	jar, err := cookiejar.New(nil)
 	if err != nil {
-		routerCircuitBreaker.RecordFailure()
-		return fmt.Errorf("failed to create cookie jar: %v", err)
+		return nil, fmt.Errorf("failed to create cookie jar: %w", err)
 	}
-
-	client := &http.Client{
+	return &http.Client{
 		Jar:     jar,
 		Timeout: time.Duration(config.TimeoutSeconds) * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: !config.VerifySSL,
-			},
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: !config.VerifySSL},
 		},
+	}, nil
+}
+
+// restartRouterHTTP restarts router via HTTP interface
+func restartRouterHTTP(config RouterConfig) error {
+	allow := func() bool { return true }
+	return runHTTPRestart(context.Background(), config, allow, allow)
+}
+
+func runHTTPRestart(ctx context.Context, config RouterConfig, canSend, startCommand func() bool) error {
+	// Check circuit breaker before attempting
+	if !routerCircuitBreaker.CanExecute() {
+		return fmt.Errorf("circuit breaker open - router HTTP calls temporarily disabled (state: %s)",
+			routerCircuitBreaker.GetState())
 	}
 
-	// Step 1: Login with retry
-	LogInfo("🔐 Logging into router at %s", config.LoginURL)
-	if err := loginRouterHTTPWithRetry(client, config, 2); err != nil {
-		routerCircuitBreaker.RecordFailure()
-		return fmt.Errorf("login failed: %v", err)
+	client, err := newRouterHTTPClient(config)
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+
+	// Retry authentication and token retrieval, never the restart command.
+	err = retryRouterRequest(ctx, canSend, 2, func() error {
+		// A cookie returned by a failed login must not satisfy the next attempt.
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			return err
+		}
+		client.Jar = jar
+		return loginRouterHTTPContext(ctx, client, config)
+	})
+	if err != nil {
+		return routerFailure(ctx, "login", err)
 	}
 
-	LogInfo("✅ Router login successful")
-
-	// Step 2: Get CSRF token if enabled (with retry)
 	var csrfToken string
 	if config.CSRFEnabled {
-		LogInfo("🔑 Fetching CSRF token...")
-		token, err := getCSRFTokenWithRetry(client, config, 3)
+		err = retryRouterRequest(ctx, canSend, 3, func() error {
+			token, err := getCSRFTokenContext(ctx, client, config)
+			csrfToken = token
+			return err
+		})
 		if err != nil {
-			routerCircuitBreaker.RecordFailure()
-			return fmt.Errorf("failed to get CSRF token: %v", err)
+			return routerFailure(ctx, "CSRF token retrieval", err)
 		}
-		csrfToken = token
-		LogInfo("✅ CSRF token obtained: %s", csrfToken)
 	}
 
-	// Step 3: Send restart command
-	LogInfo("📤 Sending restart command to router")
-	if err := sendRestartCommandHTTP(client, config, csrfToken); err != nil {
-		routerCircuitBreaker.RecordFailure()
-		return fmt.Errorf("restart command failed: %v", err)
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	
-	// Record success
+	if !startCommand() {
+		return errRestartNotSent
+	}
+	if err := sendRestartCommandHTTPContext(ctx, client, config, csrfToken); err != nil {
+		return routerFailure(ctx, "restart command", err)
+	}
 	routerCircuitBreaker.RecordSuccess()
-	LogInfo("✅ Restart command sent successfully")
-
 	return nil
 }
 
-// loginRouterHTTPWithRetry performs HTTP login with retry logic
-func loginRouterHTTPWithRetry(client *http.Client, config RouterConfig, maxRetries int) error {
-	var lastErr error
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		err := loginRouterHTTP(client, config)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		if attempt < maxRetries {
-			delay := time.Duration(attempt) * 500 * time.Millisecond
-			LogDebug("Login attempt %d failed, retrying in %v: %v", attempt, delay, err)
-			time.Sleep(delay)
-		}
+// Cancellation and lost leases are local decisions, not router failures.
+func routerFailure(ctx context.Context, operation string, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return lastErr
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, errRestartNotSent) {
+		routerCircuitBreaker.RecordFailure()
+	}
+	return fmt.Errorf("%s failed: %w", operation, err)
 }
 
-// getCSRFTokenWithRetry extracts CSRF token with retry logic
-func getCSRFTokenWithRetry(client *http.Client, config RouterConfig, maxRetries int) (string, error) {
-	var lastErr error
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		token, err := getCSRFToken(client, config)
-		if err == nil && token != "" {
-			return token, nil
+var errUnsafeRedirect = errors.New("unsafe router redirect")
+var errRequestRejected = errors.New("router rejected the request")
+
+func retryRouterRequest(ctx context.Context, canSend func() bool, attempts int, send func() error) error {
+	for attempt := 1; ; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if err != nil {
-			lastErr = err
-		} else {
-			lastErr = fmt.Errorf("empty token returned")
+		if !canSend() {
+			return errRestartNotSent
 		}
-		if attempt < maxRetries {
-			delay := time.Duration(attempt) * 500 * time.Millisecond
-			LogDebug("CSRF token attempt %d failed, retrying in %v: %v", attempt, delay, lastErr)
-			time.Sleep(delay)
+		err := send()
+		if err == nil || attempt >= attempts || errors.Is(err, errRequestRejected) || errors.Is(err, errUnsafeRedirect) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 		}
 	}
-	return "", lastErr
+}
+
+// routerRequest merges form fields with existing query parameters for GET.
+func routerRequest(method, endpoint string, fields url.Values, headers map[string]string) (*http.Request, error) {
+	var req *http.Request
+	var err error
+	switch strings.ToUpper(method) {
+	case http.MethodGet:
+		req, err = http.NewRequest(http.MethodGet, endpoint, nil)
+		if err == nil && len(fields) > 0 {
+			query := req.URL.Query()
+			for key, values := range fields {
+				query[key] = values
+			}
+			req.URL.RawQuery = query.Encode()
+		}
+	case http.MethodPost, "":
+		req, err = http.NewRequest(http.MethodPost, endpoint, strings.NewReader(fields.Encode()))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported router HTTP method %q", method)
+	}
+	if err != nil {
+		return nil, routerRequestError(err)
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	return req, nil
+}
+
+// A destination may include extra query fields such as a CSRF token or
+// a login error. Match the routing parameters configured for the endpoint.
+func routerEndpoint(destination *url.URL, endpoint string) bool {
+	if endpoint == "" {
+		return false
+	}
+	target, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	query := destination.Query()
+	for key, values := range target.Query() {
+		if !slices.Equal(query[key], values) {
+			return false
+		}
+	}
+	base := *destination
+	base.RawQuery = target.RawQuery
+	return sameHTTPEndpoint(base.String(), endpoint)
+}
+
+// Restrict implicit redirects without restricting explicitly configured URLs.
+// Login, uptime and token requests must never issue a restart via redirect.
+func doRouterRequest(ctx context.Context, client *http.Client, req *http.Request, config RouterConfig, operation string) (*http.Response, error) {
+	if operation != "restart" && req.Method == http.MethodGet && strings.EqualFold(config.RestartMethod, http.MethodGet) &&
+		routerEndpoint(req.URL, config.RestartURL) {
+		return nil, fmt.Errorf("%w: %s targets restart URL", errRequestRejected, operation)
+	}
+	safe := *client
+	safe.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		previous := via[len(via)-1].URL
+		upgrade := previous.Scheme == "http" && next.URL.Scheme == "https" &&
+			strings.EqualFold(previous.Hostname(), next.URL.Hostname()) &&
+			(previous.Port() == "" || previous.Port() == "80") && (next.URL.Port() == "" || next.URL.Port() == "443")
+		if len(via) >= 10 || next.URL.User != nil || (!sameOrigin(previous, next.URL) && !upgrade) {
+			return errUnsafeRedirect
+		}
+		if operation == "restart" && next.Method != http.MethodGet {
+			return fmt.Errorf("%w: refusing to replay restart", errUnsafeRedirect)
+		}
+		if (next.Method == http.MethodPost || strings.EqualFold(config.RestartMethod, http.MethodGet)) && routerEndpoint(next.URL, config.RestartURL) {
+			return fmt.Errorf("%w: redirect to restart endpoint", errUnsafeRedirect)
+		}
+		if operation != "login" && routerEndpoint(next.URL, config.LoginURL) {
+			return fmt.Errorf("%w: %s redirected to login", errRequestRejected, operation)
+		}
+		// net/http otherwise includes credentials and tokens from GET URLs.
+		if previous.RawQuery != "" {
+			next.Header.Del("Referer")
+		}
+		if client.CheckRedirect != nil {
+			return client.CheckRedirect(next, via)
+		}
+		return nil
+	}
+	if operation == "restart" && req.Method == http.MethodGet {
+		// net/http may transparently replay a GET on a stale pooled connection.
+		// Use a fresh connection for this non-idempotent request.
+		safe.CloseIdleConnections()
+	}
+	return safe.Do(req.WithContext(ctx))
+}
+
+// net/http includes the full URL in request errors. GET queries can contain
+// passwords or CSRF tokens, and these errors are logged and saved in history.
+func routerRequestError(err error) error {
+	if e, ok := err.(*url.Error); ok {
+		return e.Err
+	}
+	return err
 }
 
 // loginRouterHTTP performs HTTP login
 func loginRouterHTTP(client *http.Client, config RouterConfig) error {
+	return loginRouterHTTPContext(context.Background(), client, config)
+}
+
+func loginRouterHTTPContext(ctx context.Context, client *http.Client, config RouterConfig) error {
 	// Prepare login data
 	formData := url.Values{}
-	
-	// Add configured form fields
+
+	replacer := strings.NewReplacer("{username}", config.Username, "{password}", config.Password)
 	for key, value := range config.LoginFormFields {
-		// Replace placeholders
-		value = strings.ReplaceAll(value, "{username}", config.Username)
-		value = strings.ReplaceAll(value, "{password}", config.Password)
-		formData.Set(key, value)
+		formData.Set(key, replacer.Replace(value))
 	}
 
 	// If no form fields configured, use defaults
@@ -277,82 +410,50 @@ func loginRouterHTTP(client *http.Client, config RouterConfig) error {
 		formData.Set("password", config.Password)
 	}
 
-	// Create request
-	var req *http.Request
-	var err error
-
-	encodedFormData := formData.Encode()
-	LogDebug("Login form data being sent: %s", encodedFormData)
-
-	if strings.ToUpper(config.LoginMethod) == "GET" {
-		// GET request with query parameters
-		loginURL := config.LoginURL
-		if len(formData) > 0 {
-			loginURL += "?" + encodedFormData
-		}
-		req, err = http.NewRequest("GET", loginURL, nil)
-	} else {
-		// POST request with form data
-		req, err = http.NewRequest("POST", config.LoginURL, strings.NewReader(encodedFormData))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		}
-	}
-
+	req, err := routerRequest(config.LoginMethod, config.LoginURL, formData, config.CustomHeaders)
 	if err != nil {
-		return fmt.Errorf("failed to create login request: %v", err)
-	}
-
-	// Add custom headers
-	for key, value := range config.CustomHeaders {
-		req.Header.Set(key, value)
+		return fmt.Errorf("failed to create login request: %w", err)
 	}
 
 	// Send request
-	resp, err := client.Do(req)
+	resp, err := doRouterRequest(ctx, client, req, config, "login")
 	if err != nil {
-		return fmt.Errorf("login request failed: %v", err)
+		return fmt.Errorf("login request failed: %w", routerRequestError(err))
 	}
 	defer resp.Body.Close()
 
 	// Read response body (some routers require this)
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-		LogDebug("Failed to read login response body: %v", err)
+		return fmt.Errorf("failed to read login response: %w", err)
 	}
 
-	// Check response status (accept 2xx and 3xx as success, since redirects are common for logins)
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+	// Redirects have already been followed. Rejected credentials should not
+	// cause further immediate logins that risk an account lockout.
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		return fmt.Errorf("%w: HTTP %d", errRequestRejected, resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("login failed with status code: %d", resp.StatusCode)
 	}
-	
-	// Debug: Log cookies received from login response
-	loginCookies := resp.Cookies()
-	LogDebug("Login response status: %d, cookies received: %d", resp.StatusCode, len(loginCookies))
-	for _, cookie := range loginCookies {
-		LogDebug("  Login cookie: %s=%s (Domain: %s, Path: %s)", cookie.Name, cookie.Value, cookie.Domain, cookie.Path)
-	}
 
-	// Debug: Log all cookies in the jar for this URL
-	parsedURL, _ := url.Parse(config.LoginURL)
-	jarCookies := client.Jar.Cookies(parsedURL)
-	LogDebug("Cookies in jar after login for %s: %d cookies", parsedURL.Host, len(jarCookies))
-	for _, cookie := range jarCookies {
-		LogDebug("  Jar cookie: %s=%s (Path: %s)", cookie.Name, cookie.Value, cookie.Path)
-	}
-
-	// Check for session cookie if specified
 	if config.SessionCookieName != "" {
-		found := false
-		for _, cookie := range jarCookies {
-			if cookie.Name == config.SessionCookieName {
-				found = true
-				LogDebug("Session cookie found in jar: %s", cookie.Name)
-				break
+		if client.Jar == nil {
+			return fmt.Errorf("session cookie requires a cookie jar")
+		}
+		// Login may set a cookie scoped only to the protected endpoint.
+		target := req.URL
+		if config.RestartURL != "" {
+			target, err = url.Parse(config.RestartURL)
+			if err != nil {
+				return fmt.Errorf("invalid restart URL")
 			}
 		}
-		if !found {
-			return fmt.Errorf("session cookie not found: %s", config.SessionCookieName)
+		for _, cookie := range client.Jar.Cookies(target) {
+			if cookie.Name == config.SessionCookieName && cookie.Value != "" {
+				return nil
+			}
 		}
+		return fmt.Errorf("session cookie not found: %s", config.SessionCookieName)
 	}
 
 	return nil
@@ -360,32 +461,32 @@ func loginRouterHTTP(client *http.Client, config RouterConfig) error {
 
 // getCSRFToken extracts CSRF token from the router page
 func getCSRFToken(client *http.Client, config RouterConfig) (string, error) {
+	return getCSRFTokenContext(context.Background(), client, config)
+}
+
+func getCSRFTokenContext(ctx context.Context, client *http.Client, config RouterConfig) (string, error) {
 	// Determine which URL to fetch the token from
 	tokenURL := config.CSRFTokenURL
 	if tokenURL == "" {
 		tokenURL = config.RestartURL
 	}
 
-	// Create request
-	req, err := http.NewRequest("GET", tokenURL, nil)
+	req, err := routerRequest(http.MethodGet, tokenURL, nil, config.CustomHeaders)
 	if err != nil {
-		return "", fmt.Errorf("failed to create request: %v", err)
-	}
-
-	// Add custom headers
-	for key, value := range config.CustomHeaders {
-		req.Header.Set(key, value)
+		return "", fmt.Errorf("failed to create request: %w", err)
 	}
 
 	// Send request
-	resp, err := client.Do(req)
+	resp, err := doRouterRequest(ctx, client, req, config, "token")
 	if err != nil {
-		return "", fmt.Errorf("request failed: %v", err)
+		return "", fmt.Errorf("request failed: %w", routerRequestError(err))
 	}
 	defer resp.Body.Close()
 
-	// Check response status
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		return "", fmt.Errorf("%w: HTTP %d", errRequestRejected, resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
@@ -416,44 +517,24 @@ func getCSRFToken(client *http.Client, config RouterConfig) (string, error) {
 		}
 	}
 
-	// Method 2: Extract from input field by name attribute
-	if token == "" && config.CSRFTokenInputName != "" {
-		// Pattern: <input ... name="csrftoken" value="TOKEN" ...>
-		pattern := fmt.Sprintf(`name="%s"\s+value="([^"]+)"`, regexp.QuoteMeta(config.CSRFTokenInputName))
-		re := regexp.MustCompile(pattern)
-		matches := re.FindStringSubmatch(bodyStr)
-		if len(matches) > 1 {
-			token = matches[1]
-		}
-
-		// Try reverse order: value="TOKEN" name="csrftoken"
-		if token == "" {
-			pattern = fmt.Sprintf(`value="([^"]+)"\s+name="%s"`, regexp.QuoteMeta(config.CSRFTokenInputName))
-			re = regexp.MustCompile(pattern)
-			matches = re.FindStringSubmatch(bodyStr)
-			if len(matches) > 1 {
-				token = matches[1]
-			}
-		}
-	}
-
-	// Method 3: Default fallback - look for common CSRF token patterns
+	// Parse inputs as HTML so attribute order, quotes and entities work.
 	if token == "" {
-		// Try common patterns
-		patterns := []string{
-			`name="csrftoken"\s+value="([^"]+)"`,
-			`value="([^"]+)"\s+name="csrftoken"`,
-			`name="csrf_token"\s+value="([^"]+)"`,
-			`value="([^"]+)"\s+name="csrf_token"`,
-			`name="_csrf"\s+value="([^"]+)"`,
-			`value="([^"]+)"\s+name="_csrf"`,
+		doc, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
+		if err != nil {
+			return "", fmt.Errorf("failed to parse token page: %w", err)
 		}
-
-		for _, pattern := range patterns {
-			re := regexp.MustCompile(pattern)
-			matches := re.FindStringSubmatch(bodyStr)
-			if len(matches) > 1 {
-				token = matches[1]
+		inputs := doc.Find("input[name][value]")
+		for _, name := range []string{config.CSRFTokenInputName, "csrftoken", "csrf_token", "_csrf"} {
+			if name == "" {
+				continue
+			}
+			inputs.EachWithBreak(func(_ int, input *goquery.Selection) bool {
+				if input.AttrOr("name", "") == name {
+					token = input.AttrOr("value", "")
+				}
+				return token == ""
+			})
+			if token != "" {
 				break
 			}
 		}
@@ -468,10 +549,18 @@ func getCSRFToken(client *http.Client, config RouterConfig) (string, error) {
 
 // sendRestartCommandHTTP sends restart command via HTTP
 func sendRestartCommandHTTP(client *http.Client, config RouterConfig, csrfToken string) error {
+	return sendRestartCommandHTTPContext(context.Background(), client, config, csrfToken)
+}
+
+func sendRestartCommandHTTPContext(ctx context.Context, client *http.Client, config RouterConfig, csrfToken string) error {
 	// Prepare restart data
 	formData := url.Values{}
-	
-	// Add CSRF token if provided
+
+	for key, value := range config.RestartFormFields {
+		formData.Set(key, value)
+	}
+
+	// A fresh token takes precedence over static form fields.
 	if csrfToken != "" {
 		csrfFieldName := config.CSRFTokenField
 		if csrfFieldName == "" {
@@ -479,44 +568,16 @@ func sendRestartCommandHTTP(client *http.Client, config RouterConfig, csrfToken 
 		}
 		formData.Set(csrfFieldName, csrfToken)
 	}
-	
-	// Add configured form fields
-	for key, value := range config.RestartFormFields {
-		formData.Set(key, value)
-	}
 
-	// Create request
-	var req *http.Request
-	var err error
-
-	if strings.ToUpper(config.RestartMethod) == "GET" {
-		// GET request with query parameters
-		restartURL := config.RestartURL
-		if len(formData) > 0 {
-			restartURL += "?" + formData.Encode()
-		}
-		req, err = http.NewRequest("GET", restartURL, nil)
-	} else {
-		// POST request with form data
-		req, err = http.NewRequest("POST", config.RestartURL, strings.NewReader(formData.Encode()))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		}
-	}
-
+	req, err := routerRequest(config.RestartMethod, config.RestartURL, formData, config.CustomHeaders)
 	if err != nil {
-		return fmt.Errorf("failed to create restart request: %v", err)
-	}
-
-	// Add custom headers
-	for key, value := range config.CustomHeaders {
-		req.Header.Set(key, value)
+		return fmt.Errorf("failed to create restart request: %w", err)
 	}
 
 	// Send request
-	resp, err := client.Do(req)
+	resp, err := doRouterRequest(ctx, client, req, config, "restart")
 	if err != nil {
-		return fmt.Errorf("restart request failed: %v", err)
+		return fmt.Errorf("restart request failed: %w", routerRequestError(err))
 	}
 	defer resp.Body.Close()
 
@@ -526,56 +587,107 @@ func sendRestartCommandHTTP(client *http.Client, config RouterConfig, csrfToken 
 	}
 
 	// Check response status (be lenient - some routers disconnect before responding)
-	if resp.StatusCode >= 400 && resp.StatusCode < 600 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("restart command failed with status code: %d", resp.StatusCode)
 	}
 
 	return nil
 }
 
+// routerHostKeyCallback supports raw public keys, OpenSSH .pub files and
+// ssh-keyscan output. Preserve hostname checks for known_hosts entries.
+func routerHostKeyCallback(path string) (ssh.HostKeyCallback, error) {
+	check, _, err := routerSSHHostKeys(path)
+	return check, err
+}
+
+// A router can offer several keys. Negotiate the type of the configured key
+// instead of letting an unrelated key win the default SSH preference order.
+func routerSSHHostKeys(path string) (ssh.HostKeyCallback, []string, error) {
+	if path == "" {
+		LogWarn("⚠️  SSH host key validation disabled (no host key file configured)")
+		return ssh.InsecureIgnoreHostKey(), nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read SSH host key file: %w", err)
+	}
+	if key, err := ssh.ParsePublicKey(data); err == nil {
+		return ssh.FixedHostKey(key), pinnedHostKeyAlgorithms(key), nil
+	}
+	if marker, _, key, _, rest, err := ssh.ParseKnownHosts(data); err == nil {
+		check, err := knownhosts.New(path)
+		if marker == "" && len(bytes.TrimSpace(rest)) == 0 {
+			return check, pinnedHostKeyAlgorithms(key), err
+		}
+		return check, nil, err
+	}
+	key, _, options, rest, err := ssh.ParseAuthorizedKey(data)
+	if err != nil || len(options) != 0 || len(bytes.TrimSpace(rest)) != 0 {
+		return nil, nil, fmt.Errorf("expected a single SSH public key or known_hosts file in %s", path)
+	}
+	return ssh.FixedHostKey(key), pinnedHostKeyAlgorithms(key), nil
+}
+
+func pinnedHostKeyAlgorithms(key ssh.PublicKey) []string {
+	if key.Type() == ssh.KeyAlgoRSA {
+		return []string{ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSASHA512}
+	}
+	return []string{key.Type()}
+}
+
 // restartRouterSSH restarts router via SSH
 func restartRouterSSH(config RouterConfig) error {
-	// Read and parse allowed host public key if provided
-	var hostKeyCallback ssh.HostKeyCallback
-	
-	if config.SSHHostKeyFile != "" {
-		pubKeyBytes, err := os.ReadFile(config.SSHHostKeyFile)
-		if err != nil {
-			return fmt.Errorf("failed to read SSH host key file '%s': %v", config.SSHHostKeyFile, err)
-		}
-		
-		allowedKey, err := ssh.ParsePublicKey(pubKeyBytes)
-		if err != nil {
-			return fmt.Errorf("failed to parse SSH host key: %v", err)
-		}
-		
-		hostKeyCallback = ssh.FixedHostKey(allowedKey)
-		LogDebug("SSH host key validation enabled using: %s", config.SSHHostKeyFile)
-	} else {
-		// No host key file configured - use insecure callback with warning
-		LogWarn("⚠️  SSH host key validation disabled (no host key file configured)")
-		hostKeyCallback = ssh.InsecureIgnoreHostKey()
+	return connectRouterSSH(config, func() bool { return true })
+}
+
+func connectRouterSSH(config RouterConfig, canSend func() bool) error {
+	return connectRouterSSHContext(context.Background(), config, canSend)
+}
+
+func connectRouterSSHContext(ctx context.Context, config RouterConfig, canSend func() bool) error {
+	hostKeyCallback, hostKeyAlgorithms, err := routerSSHHostKeys(config.SSHHostKeyFile)
+	if err != nil {
+		return err
 	}
-	
+
 	// SSH client configuration
 	sshConfig := &ssh.ClientConfig{
 		User: config.Username,
 		Auth: []ssh.AuthMethod{
 			ssh.Password(config.Password),
 		},
-		HostKeyCallback: hostKeyCallback,
-		Timeout:         time.Duration(config.TimeoutSeconds) * time.Second,
+		HostKeyCallback:   hostKeyCallback,
+		HostKeyAlgorithms: hostKeyAlgorithms,
+		Timeout:           time.Duration(config.TimeoutSeconds) * time.Second,
 	}
 
 	// Connect to router
-	address := fmt.Sprintf("%s:%d", config.Address, config.Port)
+	address := net.JoinHostPort(config.Address, strconv.Itoa(config.Port))
 	LogInfo("🔐 Connecting to router via SSH at %s", address)
 
-	client, err := ssh.Dial("tcp", address, sshConfig)
+	// ssh.Dial only bounds TCP setup. Bound the handshake and command too.
+	deadline := time.Now().Add(sshConfig.Timeout)
+	dialer := net.Dialer{Deadline: deadline}
+	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
-		return fmt.Errorf("SSH connection failed: %v", err)
+		return fmt.Errorf("SSH connection failed: %w", err)
 	}
+	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stopCancel()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return fmt.Errorf("setting SSH deadline: %w", err)
+	}
+	sshConn, channels, requests, err := ssh.NewClientConn(conn, address, sshConfig)
+	if err != nil {
+		return fmt.Errorf("SSH handshake failed: %w", err)
+	}
+	client := ssh.NewClient(sshConn, channels, requests)
 	defer client.Close()
+	if canSend == nil {
+		return nil
+	}
 
 	// Create session
 	session, err := client.NewSession()
@@ -584,29 +696,21 @@ func restartRouterSSH(config RouterConfig) error {
 	}
 	defer session.Close()
 
-	// Execute restart command
-	LogInfo("📤 Executing SSH restart command: %s", config.RestartCommand)
-	
-	var outputBuf bytes.Buffer
-	session.Stdout = &outputBuf
-	session.Stderr = &outputBuf
-
-	err = session.Run(config.RestartCommand)
-	
-	// Note: SSH session might disconnect during restart, which is expected
-	// Check output for success indicators
-	output := outputBuf.String()
-	if output != "" {
-		LogInfo("📋 SSH command output: %s", strings.TrimSpace(output))
+	if ctx.Err() != nil || !canSend() {
+		return errRestartNotSent
 	}
-
-	if err != nil {
-		// Check if error is due to connection being closed (expected during restart)
-		if strings.Contains(err.Error(), "connection") || strings.Contains(err.Error(), "closed") {
-			LogInfo("✅ Connection closed during restart (expected behavior)")
+	// Execute restart command
+	LogInfo("📤 Executing SSH restart command")
+	if err := session.Run(config.RestartCommand); err != nil {
+		// A router may disconnect after accepting the command, before exit status.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, disconnected := err.(*ssh.ExitMissingError); disconnected && time.Now().Before(deadline) {
+			LogInfo("SSH session closed during restart, verifying connectivity")
 			return nil
 		}
-		return fmt.Errorf("restart command failed: %v", err)
+		return fmt.Errorf("restart command failed: %w", err)
 	}
 
 	return nil
@@ -617,51 +721,32 @@ func restartRouterTelnet(config RouterConfig) error {
 	// Note: Telnet implementation requires additional package
 	// For now, return not implemented error
 	// In a full implementation, use a telnet library like github.com/ziutek/telnet
-	
+
 	return fmt.Errorf("telnet support not yet implemented - please use SSH or HTTP")
 }
 
 // VerifyRestartSuccess verifies that the restart was successful by pinging sites
 func VerifyRestartSuccess(sites []Site, config Config, dnsCache *DNSCache) bool {
-	LogInfo("⏳ Verifying restart success (waiting %d seconds for router to come online)...", config.RestartWaitSeconds)
-	
-	// Wait for router to come back online
-	time.Sleep(time.Duration(config.RestartWaitSeconds) * time.Second)
-	
-	// Try pinging sites
-	verificationCount := min(config.VerificationSiteCount, len(sites))
-	successCount := 0
-	
-	LogInfo("🔍 Testing connectivity to %d verification sites...", verificationCount)
-	
-	for i := 0; i < verificationCount; i++ {
-		site := sites[i]
-		LogInfo("   Testing %s...", getSiteDisplayName(site))
-		
-		result := PingSiteWithDNS(site, config.PostRestartPingCount, config.PingTimeoutSeconds, dnsCache, config.UseRawSockets)
-		if result.Success && result.PacketLoss < 50 {
-			successCount++
-			LogInfo("   ✓ %s is reachable (latency: %.2fms)", 
-				getSiteDisplayName(site), result.Latency)
-		} else {
-			LogWarn("   ✗ %s is not reachable (packet loss: %d%%)", 
-				getSiteDisplayName(site), result.PacketLoss)
-		}
+	return verifyRestartSuccess(sites, config, nil, func(site Site) PingResult {
+		return PingSiteWithDNS(site, config.PostRestartPingCount, config.PingTimeoutSeconds, dnsCache, config.UseRawSockets)
+	})
+}
+
+func verifyRestartSuccess(sites []Site, config Config, stop <-chan struct{}, probe func(Site) PingResult) bool {
+	if len(sites) == 0 || config.VerificationSiteCount < 1 {
+		return false
 	}
-	
-	// Consider successful if at least half of verified sites are reachable
-	threshold := (verificationCount + 1) / 2
-	success := successCount >= threshold
-	
-	if success {
-		LogInfo("✅ Restart verification successful (%d/%d sites reachable)", 
-			successCount, verificationCount)
-	} else {
-		LogWarn("⚠️  Restart verification failed (%d/%d sites reachable, need %d)", 
-			successCount, verificationCount, threshold)
+	LogInfo("Waiting %d seconds for router to come online", config.RestartWaitSeconds)
+	if !waitOrStop(stop, time.Duration(config.RestartWaitSeconds)*time.Second) {
+		return false
 	}
-	
-	return success
+
+	result := verifyConnectivity(sites, config.VerificationSiteCount, probe)
+	if result.Error != nil {
+		LogWarn("Restart verification failed: %v", result.Error)
+		return false
+	}
+	return result.SitesChecked > 0 && result.SitesUp*2 >= result.SitesChecked
 }
 
 // maxResponseSize is the maximum size of HTTP response body to read (10MB)
@@ -669,428 +754,222 @@ const maxResponseSize = 10 * 1024 * 1024
 
 // readResponseBody reads the response body with a size limit
 func readResponseBody(resp *http.Response) ([]byte, error) {
-	limitedReader := io.LimitReader(resp.Body, maxResponseSize)
-	return io.ReadAll(limitedReader)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+	if len(data) > maxResponseSize {
+		return nil, fmt.Errorf("router response exceeds %d bytes", maxResponseSize)
+	}
+	return data, err
 }
 
 // GetRouterUptime fetches and parses the router uptime from the configured URL
 // Returns uptime duration and whether a power outage is suspected
 func GetRouterUptime(config RouterConfig) (time.Duration, bool, error) {
+	return getRouterUptimeContext(context.Background(), config)
+}
+
+func getRouterUptimeContext(ctx context.Context, config RouterConfig) (time.Duration, bool, error) {
 	if !config.UptimeCheckEnabled || config.UptimeCheckURL == "" {
 		return 0, false, fmt.Errorf("uptime check not enabled or URL not configured")
 	}
-	
+
 	// Check circuit breaker
-	if !routerCircuitBreaker.CanExecute() {
+	if !uptimeCircuitBreaker.CanExecute() {
 		return 0, false, fmt.Errorf("circuit breaker open - router HTTP calls temporarily disabled")
 	}
-	
-	LogInfo("📊 Checking router uptime from %s", config.UptimeCheckURL)
-	
-	// Create HTTP client with cookie jar
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return 0, false, fmt.Errorf("failed to create cookie jar: %v", err)
-	}
 
-	client := &http.Client{
-		Jar:     jar,
-		Timeout: time.Duration(config.TimeoutSeconds) * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: !config.VerifySSL,
-			},
-		},
+	LogInfo("📊 Checking router uptime")
+
+	client, err := newRouterHTTPClient(config)
+	if err != nil {
+		return 0, false, err
 	}
-	
+	defer client.CloseIdleConnections()
+
 	// Login first if we need authentication
 	if config.LoginURL != "" && config.Username != "" {
 		LogInfo("🔐 Logging into router for uptime check...")
-		if err := loginRouterHTTP(client, config); err != nil {
+		if err := loginRouterHTTPContext(ctx, client, config); err != nil {
+			if ctx.Err() != nil {
+				return 0, false, ctx.Err()
+			}
 			LogWarn("⚠️  Login failed for uptime check, trying without auth: %v", err)
 			// Continue anyway - the page might be accessible without login
 		} else {
 			LogInfo("✅ Login successful")
-			
-			// Debug: Log cookies in jar after login for uptime URL
-			if parsedURL, err := url.Parse(config.UptimeCheckURL); err == nil {
-				jarCookies := jar.Cookies(parsedURL)
-				LogDebug("Cookies in jar after login for uptime URL (%s): %d cookies", parsedURL.Host, len(jarCookies))
-				for _, cookie := range jarCookies {
-					LogDebug("  Jar cookie: %s=%s (Path: %s)", cookie.Name, cookie.Value, cookie.Path)
-				}
-			}
 		}
 	}
-	
-	// Fetch the uptime page
-	req, err := http.NewRequest("GET", config.UptimeCheckURL, nil)
+
+	req, err := routerRequest(http.MethodGet, config.UptimeCheckURL, nil, config.CustomHeaders)
 	if err != nil {
-		return 0, false, fmt.Errorf("failed to create request: %v", err)
+		return 0, false, fmt.Errorf("failed to create request: %w", err)
 	}
-	
-	// Add custom headers
-	for key, value := range config.CustomHeaders {
-		req.Header.Set(key, value)
-	}
-	
-	// Debug: Log cookies being sent with request
-	if parsedURL, err := url.Parse(config.UptimeCheckURL); err == nil {
-		cookies := jar.Cookies(parsedURL)
-		LogDebug("Cookies being sent with uptime request (%s): %d cookies", config.UptimeCheckURL, len(cookies))
-		for _, cookie := range cookies {
-			LogDebug("  - %s=%s", cookie.Name, cookie.Value)
+
+	resp, err := doRouterRequest(ctx, client, req, config, "uptime")
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
 		}
-	}
-	
-	resp, err := client.Do(req)
-	if err != nil {
-		routerCircuitBreaker.RecordFailure()
-		return 0, false, fmt.Errorf("failed to fetch uptime page: %v", err)
+		uptimeCircuitBreaker.RecordFailure()
+		return 0, false, fmt.Errorf("failed to fetch uptime page: %w", routerRequestError(err))
 	}
 	defer resp.Body.Close()
-	
-	// Check for error status codes
-	// Note: Go's http.Client follows redirects automatically, so 3xx won't appear here.
-	// A redirect to login page would result in status 200 with the login page HTML,
-	// which will fail during uptime parsing (and be caught there).
+
 	if resp.StatusCode != 200 {
-		routerCircuitBreaker.RecordFailure()
+		uptimeCircuitBreaker.RecordFailure()
 		return 0, false, fmt.Errorf("uptime page returned status %d", resp.StatusCode)
 	}
-	
+
 	body, err := readResponseBody(resp)
 	if err != nil {
-		routerCircuitBreaker.RecordFailure()
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		uptimeCircuitBreaker.RecordFailure()
 		return 0, false, fmt.Errorf("failed to read response body: %v", err)
 	}
-	
+
 	LogDebug("Uptime page response: status=%d, body_length=%d bytes", resp.StatusCode, len(body))
-	
+
 	if len(body) == 0 {
-		routerCircuitBreaker.RecordFailure()
+		uptimeCircuitBreaker.RecordFailure()
 		return 0, false, fmt.Errorf("uptime page returned empty response")
 	}
-	
+
 	bodyStr := string(body)
-	
+
 	// Parse uptime from HTML
 	uptime, err := parseRouterUptime(bodyStr, config.UptimePattern)
 	if err != nil {
-		// Log a larger HTML preview at warn level for troubleshooting
-		preview := bodyStr
-		if len(preview) > 1000 {
-			preview = preview[:1000] + "..."
-		}
-		LogDebug("Uptime page HTML that failed parsing:\n%s", preview)
-		return 0, false, fmt.Errorf("failed to parse uptime: %v", err)
+		uptimeCircuitBreaker.RecordFailure()
+		return 0, false, fmt.Errorf("failed to parse uptime: %w", err)
 	}
-	
+
 	LogInfo("📊 Router uptime: %s", formatDuration(uptime))
-	
+
 	// Record success with circuit breaker
-	routerCircuitBreaker.RecordSuccess()
-	
+	uptimeCircuitBreaker.RecordSuccess()
+
 	// Consider it a power outage if uptime is less than 10 minutes
 	powerOutageSuspected := uptime < 10*time.Minute
-	
+
 	if powerOutageSuspected {
 		LogWarn("⚡ Power outage suspected! Router uptime (%s) is less than 10 minutes", formatDuration(uptime))
 	} else {
 		LogInfo("✅ Router uptime is normal (no recent power loss detected)")
 	}
-	
+
 	return uptime, powerOutageSuspected, nil
 }
 
-// parseRouterUptime parses uptime from HTML content using proper HTML parsing
-// Supports formats like: "24 days 17h:22m:34s", "17h:22m:34s", "2h:30m:15s"
-func parseRouterUptime(html string, customPattern string) (time.Duration, error) {
-	var uptimeStr string
-	
-	// Use custom pattern if provided
-	// Supports two modes:
-	// 1. HTML attribute value (e.g., "atg_system_uptime") - looks for data-i18n="atg_system_uptime"
-	// 2. Regex pattern (e.g., "uptime.*?(\d+\s+days)") - extracts via regex
-	if customPattern != "" {
-		// First, try as HTML attribute selector (no special regex chars)
-		// If pattern looks like a simple identifier, treat it as data-i18n value
-		if !strings.ContainsAny(customPattern, ".*+?[](){}^$|\\") {
-			LogDebug("Using custom pattern as HTML attribute selector: %s", customPattern)
-			doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
-			if err == nil {
-				// Look for data-i18n attribute matching the pattern
-				doc.Find("[data-i18n]").Each(func(i int, s *goquery.Selection) {
-					if uptimeStr != "" {
-						return
-					}
-					if dataI18n, exists := s.Attr("data-i18n"); exists {
-						if dataI18n == customPattern || strings.Contains(dataI18n, customPattern) {
-							// Found the element, get the next td or the content
-							nextTd := s.Next()
-							if nextTd.Length() > 0 && nextTd.Is("td") {
-								uptimeStr = strings.TrimSpace(nextTd.Text())
-								LogDebug("Found uptime using attribute selector [data-i18n='%s']: %s", customPattern, uptimeStr)
-							}
-						}
-					}
-				})
-				
-				if uptimeStr != "" {
-					return parseUptimeString(uptimeStr)
-				}
-			}
-		}
-		
-		// Fallback to regex pattern matching
-		LogDebug("Using custom pattern as regex: %s", customPattern)
+// Prefer an explicitly configured or labelled uptime over unrelated times
+// (such as a WAN lease or a session timer) elsewhere on the page.
+func parseRouterUptime(html, customPattern string) (time.Duration, error) {
+	if customPattern != "" && strings.ContainsAny(customPattern, ".*+?[](){}^$|\\") {
 		re, err := regexp.Compile(customPattern)
 		if err != nil {
-			return 0, fmt.Errorf("invalid uptime pattern: %v", err)
+			return 0, fmt.Errorf("invalid uptime pattern: %w", err)
 		}
-		
-		matches := re.FindStringSubmatch(html)
-		if len(matches) > 1 {
-			uptimeStr = matches[1]
-		}
-		
-		if uptimeStr != "" {
-			LogDebug("Found uptime string using custom regex pattern: %s", uptimeStr)
-			return parseUptimeString(uptimeStr)
+		if re.NumSubexp() > 0 {
+			match := re.FindStringSubmatch(html)
+			if len(match) < 2 || match[1] == "" {
+				return 0, fmt.Errorf("configured uptime pattern did not match")
+			}
+			return parseUptimeString(match[1])
 		}
 	}
-	
-	// Parse HTML using goquery
+
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
 	if err != nil {
-		return 0, fmt.Errorf("failed to parse HTML: %v", err)
+		return 0, fmt.Errorf("failed to parse HTML: %w", err)
 	}
-	
-	// Verify document is valid
-	if doc == nil {
-		return 0, fmt.Errorf("HTML document is nil after parsing")
-	}
-	
-	// Debug: Log a sample of the HTML to see what we're working with
-	htmlPreview := html
-	if len(html) > 500 {
-		htmlPreview = html[:500] + "..."
-	}
-	LogDebug("HTML preview: %s", htmlPreview)
-	
-	// Strategy 1: Look for table cells with uptime-related attributes or content
-	// Common patterns: data-i18n="*uptime*", text containing "uptime", etc.
-	doc.Find("th, td").Each(func(i int, s *goquery.Selection) {
-		if uptimeStr != "" {
-			return // Already found
+	var best time.Duration
+	bestRank := 0
+	labelled := false
+	doc.Find("th, td, [data-i18n]").Each(func(_ int, label *goquery.Selection) {
+		attr := label.AttrOr("data-i18n", "")
+		name := strings.ToLower(attr + " " + label.Text())
+		rank := 0
+		switch {
+		case customPattern != "" && attr == customPattern:
+			rank = 4
+		case customPattern != "" && strings.Contains(attr, customPattern):
+			rank = 3
+		case customPattern != "":
+			return
+		case strings.Contains(name, "uptime") && strings.Contains(name, "system"):
+			rank = 2
+		case strings.Contains(name, "uptime"):
+			rank = 1
 		}
-		
-		text := strings.TrimSpace(s.Text())
-		textLower := strings.ToLower(text)
-		
-		// Check if this is a header cell containing "uptime"
-		if s.Is("th") && strings.Contains(textLower, "uptime") {
-			// Get the next td sibling or the td in the same row
-			nextTd := s.Next()
-			if nextTd.Length() > 0 {
-				uptimeStr = strings.TrimSpace(nextTd.Text())
-			} else {
-				// Try finding td in the same row
-				row := s.Parent()
-				if row.Is("tr") {
-					row.Find("td").Each(func(j int, td *goquery.Selection) {
-						if uptimeStr == "" {
-							uptimeStr = strings.TrimSpace(td.Text())
-						}
-					})
-				}
-			}
+		if rank <= bestRank {
+			return
 		}
-		
-		// Check if this td contains uptime-like format
-		if s.Is("td") && isUptimeFormat(text) {
-			uptimeStr = text
-		}
-		
-		// Check data-i18n attribute for uptime
-		if dataI18n, exists := s.Attr("data-i18n"); exists {
-			if strings.Contains(strings.ToLower(dataI18n), "uptime") {
-				// This is the label, get the value from next td
-				nextTd := s.Next()
-				if nextTd.Length() > 0 && nextTd.Is("td") {
-					uptimeStr = strings.TrimSpace(nextTd.Text())
-				}
+		labelled = true
+		for _, raw := range []string{label.Text(), label.Next().Text()} {
+			if d, err := parseUptimeString(raw); err == nil {
+				best, bestRank = d, rank
+				break
 			}
 		}
 	})
-	
-	// Strategy 2: If not found, look for any text matching uptime format
-	if uptimeStr == "" {
-		doc.Find("td").Each(func(i int, s *goquery.Selection) {
-			if uptimeStr != "" {
-				return
-			}
-			
-			text := strings.TrimSpace(s.Text())
-			if isUptimeFormat(text) {
-				uptimeStr = text
-			}
-		})
+	if bestRank >= 2 {
+		return best, nil
 	}
-	
-	// Strategy 3: Search raw HTML for JavaScript variables containing uptime
-	// Technicolor routers populate uptime via JS: var system_uptime = "73 days 2h:15m:30s"
-	if uptimeStr == "" {
-		LogDebug("Strategy 3: Searching raw HTML for JS uptime variables")
-		
-		jsUptimePatterns := []string{
-			// var system_uptime = "73 days 2h:15m:30s"
-			`(?i)(?:system_?uptime|uptime)\s*=\s*["'](\d+\s+days?\s+\d+h:\d+m:\d+s)["']`,
-			`(?i)(?:system_?uptime|uptime)\s*=\s*["'](\d+h:\d+m:\d+s)["']`,
-			// data-value="73 days 2h:15m:30s" or value="73 days 2h:15m:30s"
-			`(?i)(?:data-value|value)\s*=\s*["'](\d+\s+days?\s+\d+h:\d+m:\d+s)["']`,
-			`(?i)(?:data-value|value)\s*=\s*["'](\d+h:\d+m:\d+s)["']`,
-			// Generic JS: "73 days 2h:15m:30s" anywhere in script context
-			`["'](\d+\s+days?\s+\d+h:\d+m:\d+s)["']`,
-			`["'](\d+h:\d+m:\d+s)["']`,
-		}
-		
-		for _, pattern := range jsUptimePatterns {
-			re := regexp.MustCompile(pattern)
-			matches := re.FindStringSubmatch(html)
-			if len(matches) > 1 {
-				uptimeStr = strings.TrimSpace(matches[1])
-				LogDebug("Strategy 3: Found uptime via JS pattern: %s", uptimeStr)
-				break
-			}
+	if customPattern != "" {
+		return 0, fmt.Errorf("configured uptime field missing or invalid")
+	}
+
+	// An explicit system uptime in JavaScript takes precedence over a
+	// connection or session uptime shown elsewhere on the page.
+	if match := jsSystemUptime.FindStringSubmatch(html); len(match) > 1 {
+		return parseUptimeString(match[1])
+	}
+	if bestRank > 0 {
+		return best, nil
+	}
+	if match := jsUptime.FindStringSubmatch(html); len(match) > 1 {
+		return parseUptimeString(match[1])
+	}
+	if labelled {
+		return 0, fmt.Errorf("invalid labelled uptime")
+	}
+	for _, source := range []string{doc.Find("body").Text(), html} {
+		if value := embeddedUptime.FindString(source); value != "" {
+			return parseUptimeString(value)
 		}
 	}
-	
-	// Strategy 4: Fallback to searching entire text content
-	if uptimeStr == "" {
-		bodyText := doc.Find("body").Text()
-		LogDebug("Strategy 4: Searching body text for uptime pattern (text length: %d)", len(bodyText))
-		
-		// Look for uptime pattern in text
-		uptimeRe := regexp.MustCompile(`(\d+\s+days?\s+\d+h:\d+m:\d+s|\d+h:\d+m:\d+s)`)
-		matches := uptimeRe.FindStringSubmatch(bodyText)
-		if len(matches) > 1 {
-			uptimeStr = strings.TrimSpace(matches[1])
-			LogDebug("Strategy 4: Found uptime via regex: %s", uptimeStr)
-		} else {
-			LogDebug("Strategy 4: No match found with regex")
-			// Try a more lenient pattern
-			uptimeRe2 := regexp.MustCompile(`(\d+\s+day[s]?\s+\d+h:\d+m:\d+s)`)
-			matches2 := uptimeRe2.FindStringSubmatch(bodyText)
-			if len(matches2) > 1 {
-				uptimeStr = strings.TrimSpace(matches2[1])
-				LogDebug("Strategy 4: Found uptime via lenient regex: %s", uptimeStr)
-			}
-		}
-	}
-	
-	// Strategy 5: Search raw HTML source (not parsed text) for uptime-like values
-	// This catches cases where goquery can't find it but the value is in the raw source
-	if uptimeStr == "" {
-		LogDebug("Strategy 5: Searching raw HTML source for uptime patterns")
-		rawPatterns := []string{
-			`(\d+\s+days?\s+\d+h:\d+m:\d+s)`,
-			`(\d+h:\d+m:\d+s)`,
-			`(\d+\s+days?\s+\d+h\s+\d+m\s+\d+s)`,
-			`(\d+h\s+\d+m\s+\d+s)`,
-		}
-		for _, pattern := range rawPatterns {
-			re := regexp.MustCompile(pattern)
-			matches := re.FindStringSubmatch(html)
-			if len(matches) > 1 {
-				uptimeStr = strings.TrimSpace(matches[1])
-				LogDebug("Strategy 5: Found uptime in raw HTML: %s", uptimeStr)
-				break
-			}
-		}
-	}
-	
-	if uptimeStr == "" {
-		LogWarn("Failed to find uptime in HTML after all strategies")
-		// Log some of the body text to help debug
-		bodyText := doc.Find("body").Text()
-		if len(bodyText) > 200 {
-			LogDebug("Body text sample: %s", bodyText[:200])
-		}
-		return 0, fmt.Errorf("uptime not found in HTML")
-	}
-	
-	LogDebug("Found uptime string: %s", uptimeStr)
-	
-	// Parse the uptime string into duration
-	duration, err := parseUptimeString(uptimeStr)
-	if err != nil {
-		return 0, fmt.Errorf("failed to parse uptime string '%s': %v", uptimeStr, err)
-	}
-	
-	return duration, nil
+	return 0, fmt.Errorf("uptime not found in HTML")
 }
 
-// isUptimeFormat checks if a string looks like an uptime format
-func isUptimeFormat(s string) bool {
-	// Check for common uptime patterns
-	uptimePatterns := []string{
-		`^\d+\s+days?\s+\d+h:\d+m:\d+s$`,     // 24 days 17h:22m:34s
-		`^\d+h:\d+m:\d+s$`,                    // 17h:22m:34s
-		`^\d+\s+days?\s+\d+h\s+\d+m\s+\d+s$`, // 24 days 17h 22m 34s
-		`^\d+h\s+\d+m\s+\d+s$`,                // 17h 22m 34s
+var (
+	jsSystemUptime = regexp.MustCompile(`(?i)\bsystem_?uptime\s*=\s*["']([^"']+)["']`)
+	jsUptime       = regexp.MustCompile(`(?i)\buptime\s*=\s*["']([^"']+)["']`)
+	embeddedUptime = regexp.MustCompile(`(?i)(?:\d+\s+days?\s+)?\d+h[:\s]+\d+m[:\s]+\d+s`)
+	uptimeClock    = regexp.MustCompile(`(?i)^(?:(\d+)\s+days?\s+)?(\d+):([0-5]\d):([0-5]\d)$`)
+	uptimeUnits    = regexp.MustCompile(`(?i)^(?:(\d+)\s*d(?:ays?)?\s*)?(?:(\d+)\s*h(?:rs?|ours?)?\s*)?(?:(\d+)\s*m(?:ins?|inutes?)?\s*)?(?:(\d+)\s*s(?:ecs?|econds?)?)?$`)
+)
+
+// Accept a genuine zero uptime, but reject malformed or overflowing values.
+func parseUptimeString(raw string) (time.Duration, error) {
+	raw = strings.Join(strings.Fields(raw), " ")
+	parts := uptimeClock.FindStringSubmatch(raw)
+	if parts == nil {
+		parts = uptimeUnits.FindStringSubmatch(strings.ReplaceAll(raw, ":", " "))
 	}
-	
-	for _, pattern := range uptimePatterns {
-		if matched, _ := regexp.MatchString(pattern, s); matched {
-			return true
+	if raw == "" || parts == nil {
+		return 0, fmt.Errorf("unrecognized uptime format")
+	}
+	var total time.Duration
+	const maxDuration = time.Duration(1<<63 - 1)
+	for i, unit := range []time.Duration{24 * time.Hour, time.Hour, time.Minute, time.Second} {
+		if parts[i+1] == "" {
+			continue
 		}
+		n, err := strconv.ParseInt(parts[i+1], 10, 64)
+		if err != nil || n > int64((maxDuration-total)/unit) {
+			return 0, fmt.Errorf("uptime out of range")
+		}
+		total += time.Duration(n) * unit
 	}
-	
-	return false
+	return total, nil
 }
-
-// parseUptimeString converts uptime strings to time.Duration
-// Supports: "24 days 17h:22m:34s", "17h:22m:34s", "2h 30m 15s", etc.
-func parseUptimeString(uptime string) (time.Duration, error) {
-	var days, hours, minutes, seconds int
-	
-	// Normalize the string
-	uptime = strings.TrimSpace(uptime)
-	uptime = strings.ReplaceAll(uptime, ":", " ")
-	
-	// Try to parse "X days Yh Zm Ws" format
-	daysRe := regexp.MustCompile(`(\d+)\s*days?`)
-	hoursRe := regexp.MustCompile(`(\d+)\s*h`)
-	minutesRe := regexp.MustCompile(`(\d+)\s*m`)
-	secondsRe := regexp.MustCompile(`(\d+)\s*s`)
-	
-	if matches := daysRe.FindStringSubmatch(uptime); len(matches) > 1 {
-		days, _ = strconv.Atoi(matches[1])
-	}
-	
-	if matches := hoursRe.FindStringSubmatch(uptime); len(matches) > 1 {
-		hours, _ = strconv.Atoi(matches[1])
-	}
-	
-	if matches := minutesRe.FindStringSubmatch(uptime); len(matches) > 1 {
-		minutes, _ = strconv.Atoi(matches[1])
-	}
-	
-	if matches := secondsRe.FindStringSubmatch(uptime); len(matches) > 1 {
-		seconds, _ = strconv.Atoi(matches[1])
-	}
-	
-	// Calculate total duration
-	duration := time.Duration(days)*24*time.Hour +
-		time.Duration(hours)*time.Hour +
-		time.Duration(minutes)*time.Minute +
-		time.Duration(seconds)*time.Second
-	
-	if duration == 0 {
-		return 0, fmt.Errorf("could not parse uptime from: %s", uptime)
-	}
-	
-	return duration, nil
-}
-

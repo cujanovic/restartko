@@ -1,22 +1,27 @@
 package main
 
 import (
-	"crypto/sha256"
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
-	"strings"
+	"sync"
 	"time"
 )
 
 // Monitor handles the main monitoring and restart logic
 type Monitor struct {
-	config            Config
-	state             *ServiceState
-	clusterManager    *ClusterManager
-	dnsCache          *DNSCache
-	stopChan          chan struct{}
+	config             Config
+	state              *ServiceState
+	clusterManager     *ClusterManager
+	dnsCache           *DNSCache
+	ctx                context.Context
+	cancel             context.CancelFunc
+	workers            sync.WaitGroup
 	restartCoordinator *RestartCoordinator
+	ping               func(Site, int) PingResult
+	restart            func(RouterConfig) RestartResult
 }
 
 // NewMonitor creates a new monitor instance
@@ -26,13 +31,21 @@ func NewMonitor(config Config, state *ServiceState) *Monitor {
 	if dnsCacheTTL == 0 {
 		dnsCacheTTL = 5 * time.Minute
 	}
-	
+
+	ctx, cancel := context.WithCancel(context.Background())
 	monitor := &Monitor{
-		config:   config,
-		state:    state,
-		dnsCache: NewDNSCache(dnsCacheTTL),
-		stopChan: make(chan struct{}),
+		config:             config,
+		state:              state,
+		dnsCache:           NewDNSCache(dnsCacheTTL),
+		ctx:                ctx,
+		cancel:             cancel,
 		restartCoordinator: &RestartCoordinator{},
+	}
+	monitor.restart = func(router RouterConfig) RestartResult {
+		return restartRouterContext(ctx, router, monitor.canSendRestart)
+	}
+	monitor.ping = func(site Site, count int) PingResult {
+		return pingSiteContext(ctx, site, count, config.PingTimeoutSeconds, monitor.dnsCache, config.UseRawSockets)
 	}
 
 	// Initialize cluster manager if enabled
@@ -49,40 +62,65 @@ func (m *Monitor) Start() error {
 	LogInfo("   • Monitoring Interval: %d seconds", m.config.PingIntervalSeconds)
 	LogInfo("   • Monitored Sites: %d", len(m.config.Sites))
 	LogInfo("   • Router: %s (%s)", m.config.Router.Address, m.config.Router.Type)
-	
+
 	if m.config.ClusterEnabled {
 		LogInfo("   • Cluster Mode: ENABLED (Node: %s)", m.config.NodeID)
 	} else {
 		LogInfo("   • Cluster Mode: DISABLED")
 	}
 
+	// Read the previous shutdown interval before peer lock requests can save state.
+	powerLoss := detectPowerLoss(m.ctx, m.state, &m.config)
+	if m.stopped() {
+		return nil
+	}
+
 	// Start cluster manager if enabled
 	if m.clusterManager != nil {
 		if err := m.clusterManager.Start(); err != nil {
+			if errors.Is(err, context.Canceled) && m.stopped() {
+				return nil
+			}
 			return fmt.Errorf("failed to start cluster manager: %v", err)
 		}
 	}
 
+	defer func() {
+		m.Stop()
+		m.workers.Wait()
+		if m.clusterManager != nil {
+			if err := m.clusterManager.Stop(); err != nil {
+				LogError("Failed to stop cluster: %v", err)
+			}
+		}
+		m.state.mu.Lock()
+		m.state.LastShutdownTime = time.Now()
+		m.state.mu.Unlock()
+		if err := SaveState(m.state, m.config.StateFilePath); err != nil {
+			LogError("Failed to save final state: %v", err)
+		}
+	}()
+
 	// Check for power loss
-	if DetectPowerLoss(m.state, &m.config) {
-		LogWarn("⚡ Power loss detected! Waiting %d minutes before resuming normal operations...", 
+	if powerLoss {
+		LogWarn("⚡ Power loss detected! Waiting %d minutes before resuming normal operations...",
 			m.config.PowerLossRestartDelayMinutes)
-		
+
 		m.state.mu.Lock()
 		m.state.PowerLossSuspected = true
 		m.state.PowerLossDetectedAt = time.Now()
 		m.state.mu.Unlock()
 
 		// Wait for power loss delay
-		if m.config.PowerLossRestartDelayMinutes > 0 {
-			time.Sleep(time.Duration(m.config.PowerLossRestartDelayMinutes) * time.Minute)
+		if m.config.PowerLossRestartDelayMinutes > 0 && !waitOrStop(m.ctx.Done(), time.Duration(m.config.PowerLossRestartDelayMinutes)*time.Minute) {
+			return nil
 		}
 
 		LogInfo("Power loss grace period completed, resuming normal operations")
 	}
 
 	// Start state saver goroutine
-	go m.stateSaverLoop()
+	m.workers.Go(m.stateSaverLoop)
 
 	// Get primary monitoring sites (non-verification-only)
 	primarySites := m.getPrimarySites()
@@ -93,10 +131,8 @@ func (m *Monitor) Start() error {
 	// Get verification sites (sorted by priority)
 	verificationSites := m.getVerificationSites()
 
-	// Start DNS cache cleanup goroutine
-	go m.dnsCacheCleanupLoop()
-	
-	// Pre-resolve DNS for all hostnames
+	// Entries are bounded by the fixed set of configured sites. Retain the
+	// last IP for each as fallback while expired entries are re-resolved.
 	m.preResolveDNS()
 
 	LogInfo("✅ Monitor service started successfully")
@@ -104,33 +140,39 @@ func (m *Monitor) Start() error {
 	LogInfo("   • Verification sites: %d", len(verificationSites))
 	LogInfo("   • DNS Cache TTL: %d minutes", m.config.DNSCacheTTLMinutes)
 
+	m.restoreRetry()
+
 	// Start monitoring loops for each primary site
 	for _, site := range primarySites {
-		go m.monitorSiteLoop(site, verificationSites)
+		m.workers.Go(func() { m.monitorSiteLoop(site, verificationSites) })
 	}
 
 	// Wait for stop signal
-	<-m.stopChan
+	<-m.ctx.Done()
 
 	return nil
 }
 
-// Stop stops the monitoring service
+// Stop signals the workers. Start waits for them and persists the final state.
 func (m *Monitor) Stop() error {
-	LogInfo("Stopping monitor service...")
-
-	// Stop cluster manager
+	m.cancel()
 	if m.clusterManager != nil {
-		m.clusterManager.Stop()
+		m.clusterManager.cancel()
 	}
-
-	// Save final state
-	if err := SaveState(m.state, m.config.StateFilePath); err != nil {
-		LogError("Failed to save final state: %v", err)
-	}
-
-	close(m.stopChan)
 	return nil
+}
+
+func (m *Monitor) stopped() bool {
+	return m.ctx.Err() != nil
+}
+
+func waitOrStop(stop <-chan struct{}, delay time.Duration) bool {
+	select {
+	case <-stop:
+		return false
+	case <-time.After(delay):
+		return true
+	}
 }
 
 // monitorSiteLoop monitors a single site continuously
@@ -139,14 +181,16 @@ func (m *Monitor) monitorSiteLoop(site Site, verificationSites []Site) {
 	staggerDelay := m.calculateClusterStagger()
 	if staggerDelay > 0 {
 		LogInfo("Applying cluster stagger delay of %d seconds for site: %s", staggerDelay, getSiteDisplayName(site))
-		time.Sleep(time.Duration(staggerDelay) * time.Second)
+		if !waitOrStop(m.ctx.Done(), time.Duration(staggerDelay)*time.Second) {
+			return
+		}
 	}
-	
+
 	ticker := time.NewTicker(time.Duration(m.config.PingIntervalSeconds) * time.Second)
 	defer ticker.Stop()
 
 	LogInfo("Started monitoring loop for site: %s", getSiteDisplayName(site))
-	
+
 	// Perform initial check immediately after stagger delay
 	m.checkSite(site, verificationSites)
 
@@ -154,7 +198,7 @@ func (m *Monitor) monitorSiteLoop(site Site, verificationSites []Site) {
 		select {
 		case <-ticker.C:
 			m.checkSite(site, verificationSites)
-		case <-m.stopChan:
+		case <-m.ctx.Done():
 			return
 		}
 	}
@@ -167,30 +211,21 @@ func (m *Monitor) calculateClusterStagger() int {
 	if m.config.ClusterStaggerSeconds <= 0 || !m.config.ClusterEnabled {
 		return 0
 	}
-	
+
 	// If no other nodes configured, no need to stagger
 	if len(m.config.ClusterNodes) == 0 {
 		return 0
 	}
-	
-	// Create a sorted list of all node IDs
-	var allNodeIDs []string
-	
-	// If ClusterAllNodeIDs is provided, use it (recommended)
-	if len(m.config.ClusterAllNodeIDs) > 0 {
-		allNodeIDs = make([]string, len(m.config.ClusterAllNodeIDs))
-		copy(allNodeIDs, m.config.ClusterAllNodeIDs)
-	} else {
-		// Fallback: build list from this node + cluster nodes
-		// This assumes cluster_nodes contains node IDs, not URLs
-		allNodeIDs = make([]string, 0, len(m.config.ClusterNodes)+1)
-		allNodeIDs = append(allNodeIDs, m.config.NodeID)
-		allNodeIDs = append(allNodeIDs, m.config.ClusterNodes...)
+
+	// Config validation ensures this list includes all peers and this node.
+	allNodeIDs := append([]string(nil), m.config.ClusterAllNodeIDs...)
+	if len(allNodeIDs) == 0 {
+		return 0
 	}
-	
+
 	// Sort to ensure consistent ordering across all nodes
 	sort.Strings(allNodeIDs)
-	
+
 	// Find this node's position
 	nodePosition := -1
 	for i, nodeID := range allNodeIDs {
@@ -199,48 +234,69 @@ func (m *Monitor) calculateClusterStagger() int {
 			break
 		}
 	}
-	
+
 	// If node not found (shouldn't happen), default to position 0
 	if nodePosition < 0 {
 		LogWarn("Node ID '%s' not found in cluster list, using position 0", m.config.NodeID)
 		nodePosition = 0
 	}
-	
+
 	// Calculate stagger: distribute evenly across the stagger window
 	totalNodes := len(allNodeIDs)
-	staggerPerNode := m.config.ClusterStaggerSeconds / totalNodes
-	
-	offset := nodePosition * staggerPerNode
-	
-	LogInfo("Cluster stagger: node='%s' position=%d/%d offset=%ds (all nodes: %v)", 
+	offset := int(int64(nodePosition) * int64(m.config.ClusterStaggerSeconds) / int64(totalNodes))
+
+	LogInfo("Cluster stagger: node='%s' position=%d/%d offset=%ds (all nodes: %v)",
 		m.config.NodeID, nodePosition+1, totalNodes, offset, allNodeIDs)
-	
+
 	return offset
+}
+
+// Record primary and verification probes alike, including verification-only sites.
+func (m *Monitor) probe(site Site, count int) PingResult {
+	if m.stopped() {
+		return PingResult{Error: context.Canceled}
+	}
+	result := m.ping(site, count)
+	if result.inconclusive() {
+		if !m.stopped() {
+			LogError("Local ping failure for %s: %v", site.Address, result.Error)
+		}
+		return result
+	}
+	UpdateSiteState(m.state, site, result, m.config.LogSuccessfulPings == nil || *m.config.LogSuccessfulPings)
+	return result
+}
+
+func (m *Monitor) checkConnectivity(sites []Site, count int) VerificationResult {
+	return verifyConnectivity(sites, count, func(site Site) PingResult {
+		return m.probe(site, m.config.PingCount)
+	})
 }
 
 // checkSite checks a single site and handles failures
 func (m *Monitor) checkSite(site Site, verificationSites []Site) {
 	// Early check: skip if restart is in progress
-	if m.isRestartInProgress() {
+	if m.stopped() || m.isRestartInProgress() {
 		LogDebug("Skipping site check - restart in progress")
 		return
 	}
 
 	LogDebug("Checking site: %s", getSiteDisplayName(site))
 
-	// Ping the site with DNS cache
-	result := PingSiteWithDNS(site, m.config.PingCount, m.config.PingTimeoutSeconds, m.dnsCache, m.config.UseRawSockets)
-
-	// Update state (this will log the ping result to systemd)
-	UpdateSiteState(m.state, site, result, *m.config.LogSuccessfulPings)
-
-	// If site is up, nothing to do
-	if result.Success && result.PacketLoss < 50 {
+	result := m.probe(site, m.config.PingCount)
+	if result.inconclusive() {
+		return
+	}
+	if result.reachable() {
+		if m.restartCoordinator.verificationMu.TryLock() {
+			m.checkRecovery(site.Address)
+			m.restartCoordinator.verificationMu.Unlock()
+		}
 		return
 	}
 
 	// Site is down - check again if restart started while we were pinging
-	if m.isRestartInProgress() {
+	if m.stopped() || m.isRestartInProgress() {
 		LogDebug("Skipping verification - restart started during ping")
 		return
 	}
@@ -257,35 +313,142 @@ func (m *Monitor) checkSite(site Site, verificationSites []Site) {
 	defer m.restartCoordinator.verificationMu.Unlock()
 
 	// Double-check restart status after acquiring lock
-	if m.isRestartInProgress() {
+	if m.stopped() || m.isRestartInProgress() {
 		LogDebug("Skipping verification - restart started while waiting for lock")
 		return
 	}
 
-	// Verify connectivity with other sites
-	verifyResult := VerifyConnectivityWithDNS(verificationSites, m.config.VerificationSiteCount, m.config, m.dnsCache)
+	if m.restartCoordinator.retryCancel != nil {
+		return
+	}
 
+	// A second ping of the failing site is not independent confirmation.
+	others := otherSites(verificationSites, site.Address)
+	verifyResult := m.checkConnectivity(others, m.config.VerificationSiteCount)
+	if verifyResult.Error != nil {
+		LogError("Connectivity verification failed: %v", verifyResult.Error)
+		return
+	}
 	if !verifyResult.AllDown {
-		// Other sites are reachable, so it's just this specific site that's down
+		for _, other := range others[:verifyResult.SitesChecked] {
+			if !contains(verifyResult.DownSites, other.Address) {
+				m.checkRecovery(other.Address)
+			}
+		}
 		LogInfo("Other sites are reachable - issue is with %s specifically, not internet", getSiteDisplayName(site))
 		return
 	}
 
-	// All verification sites are down - internet connectivity issue
-	LogError("🔴 Multiple sites are down - internet connectivity problem detected!")
-	LogError("   Down sites: %v", verifyResult.DownSites)
+	verifyResult.DownSites = append(verifyResult.DownSites, site.Address)
+	LogError("🔴 Multiple sites are down: %v", verifyResult.DownSites)
 
-	// Create downtime signature for deduplication
-	signature := m.createDowntimeSignature(verifyResult.DownSites)
-	
-	// Check if we should handle this failure (deduplication)
-	if !m.shouldHandleFailure(signature) {
-		LogDebug("Skipping duplicate connectivity failure handling (already being processed)")
-		return
-	}
-
-	// Try to restart router (with synchronization)
+	// verificationMu serializes handling. Cooldown, pending retries and the
+	// attempt limit govern subsequent checks, including after process restart.
 	m.handleConnectivityFailure(verifyResult.DownSites)
+}
+
+func otherSites(sites []Site, failed string) []Site {
+	others := make([]Site, 0, len(sites))
+	for _, site := range sites {
+		if site.Address != failed {
+			others = append(others, site)
+		}
+	}
+	return others
+}
+
+// Recheck the same outage, including the original site, after each delay.
+func (m *Monitor) stillDown(downSites []string, delay time.Duration) bool {
+	if m.stopped() || (delay > 0 && !waitOrStop(m.ctx.Done(), delay)) {
+		return false
+	}
+	var sites []Site
+	for _, site := range m.getVerificationSites() {
+		if contains(downSites, site.Address) {
+			sites = append(sites, site)
+		}
+	}
+	result := m.checkConnectivity(sites, len(sites))
+	if result.Error != nil {
+		LogError("Connectivity verification failed: %v", result.Error)
+		return false
+	}
+	if !result.AllDown {
+		m.recovered()
+		return false
+	}
+	return !m.stopped()
+}
+
+func (m *Monitor) hasAffectedPrimary(affected []string) bool {
+	for _, site := range m.config.Sites {
+		if !site.VerificationOnly && contains(affected, site.Address) {
+			return true
+		}
+	}
+	return false
+}
+
+// A successful check outside the verification sample is also evidence that
+// connectivity is available. Ignore stale results and previous service runs.
+func (m *Monitor) healthyPrimary() bool {
+	m.state.mu.RLock()
+	defer m.state.mu.RUnlock()
+	cutoff := time.Now().Add(-time.Duration(m.config.PingIntervalSeconds) * time.Second)
+	for _, site := range m.config.Sites {
+		s := m.state.SiteStates[site.Address]
+		if !site.VerificationOnly && s != nil && !s.IsDown &&
+			!s.LastCheckTime.Before(m.state.ServiceStartTime) && s.LastCheckTime.After(cutoff) {
+			return true
+		}
+	}
+	return false
+}
+
+// A later outage should have a fresh retry budget. Only a recovery of an
+// affected site can end the previous outage. The caller holds verificationMu.
+func (m *Monitor) checkRecovery(address string) {
+	m.state.mu.RLock()
+	history := m.state.RestartHistory
+	recovered := false
+	if m.state.ConsecutiveRestartFails > 0 {
+		// Older records may only list verification targets, or the configured
+		// primaries may have changed since the outage.
+		var affected []string
+		if len(history) > 0 {
+			affected = history[len(history)-1].DownSites
+		}
+		recovered = contains(affected, address)
+		if !recovered && !m.hasAffectedPrimary(affected) {
+			for _, site := range m.config.Sites {
+				if site.Address == address && !site.VerificationOnly {
+					recovered = true
+					break
+				}
+			}
+		}
+	}
+	m.state.mu.RUnlock()
+	if recovered {
+		m.recovered()
+	}
+}
+
+// The caller holds verificationMu. Cooldown still applies after recovery.
+func (m *Monitor) recovered() {
+	LogInfo("✅ Connectivity restored, canceling restart")
+	if cancel := m.restartCoordinator.retryCancel; cancel != nil {
+		close(cancel)
+		m.restartCoordinator.retryCancel = nil
+	}
+	m.state.mu.Lock()
+	wasFailing := m.state.ConsecutiveRestartFails > 0
+	m.state.ConsecutiveRestartFails = 0
+	m.state.NextRetryAt = time.Time{}
+	m.state.mu.Unlock()
+	if wasFailing {
+		m.saveRestartState()
+	}
 }
 
 // handleConnectivityFailure handles a detected connectivity failure
@@ -298,57 +461,36 @@ func (m *Monitor) handleConnectivityFailure(downSites []string) {
 		return
 	}
 	defer m.restartCoordinator.handlerMu.Unlock()
-	
+
 	// Check if a restart is already in progress
-	if m.isRestartInProgress() {
+	if m.stopped() || m.isRestartInProgress() {
 		LogDebug("Restart already in progress, skipping connectivity failure handling")
 		return
 	}
 
 	LogInfo("🔧 Handling connectivity failure...")
 
-	// Apply grace period to allow router self-recovery
-	if m.config.RestartGracePeriodSeconds > 0 {
-		LogInfo("⏳ Applying grace period (%d seconds) to allow router self-recovery...", 
-			m.config.RestartGracePeriodSeconds)
-		time.Sleep(time.Duration(m.config.RestartGracePeriodSeconds) * time.Second)
-		
-		// Re-verify connectivity after grace period
-		LogInfo("🔍 Re-verifying connectivity after grace period...")
-		allSites := m.getAllSites()
-		verifyResult := VerifyConnectivityWithDNS(allSites, m.config.VerificationSiteCount, m.config, m.dnsCache)
-		
-		if !verifyResult.AllDown {
-			LogInfo("✅ Connectivity restored during grace period - router recovered on its own!")
-			m.clearDowntimeSignature()
-			m.clearRetryScheduled()
-			return
-		}
-		
-		LogWarn("⚠️  Connectivity still down after grace period - proceeding with restart logic")
-	}
-
-	// Apply exponential backoff if we've had recent failures
-	backoffDelay := m.calculateBackoffDelay()
-	if backoffDelay > 0 {
-		LogInfo("⏳ Applying exponential backoff delay of %s before restart attempt...", formatDuration(backoffDelay))
-		time.Sleep(backoffDelay)
-		
-		// Re-verify connectivity after backoff
-		allSites := m.getAllSites()
-		verifyResult := VerifyConnectivityWithDNS(allSites, m.config.VerificationSiteCount, m.config, m.dnsCache)
-		if !verifyResult.AllDown {
-			LogInfo("✅ Connectivity restored during backoff period")
-			m.resetBackoff()
-			m.clearDowntimeSignature()
-			return
-		}
-	}
-
-	// Check if we can attempt a restart (cheap local check first)
 	canRestart, reason := CanAttemptRestart(m.state, m.config.RestartCooldownMinutes, m.config.RestartMaxRetries)
 	if !canRestart {
 		LogWarn("Cannot attempt restart: %s", reason)
+		return
+	}
+
+	if grace := time.Duration(m.config.RestartGracePeriodSeconds) * time.Second; grace > 0 {
+		LogInfo("Waiting %s for router self-recovery", formatDuration(grace))
+		if !m.stillDown(downSites, grace) {
+			return
+		}
+	}
+	if backoff := m.calculateBackoffDelay(); backoff > 0 {
+		LogInfo("Applying backoff of %s before restart", formatDuration(backoff))
+		if !m.stillDown(downSites, backoff) {
+			return
+		}
+	}
+
+	if m.healthyPrimary() {
+		LogInfo("A primary site is reachable, skipping restart")
 		return
 	}
 
@@ -364,7 +506,10 @@ func (m *Monitor) handleConnectivityFailure(downSites []string) {
 			LogWarn("Could not acquire cluster lock - another node is handling the restart")
 			return
 		}
-		defer m.clusterManager.ReleaseLock()
+		defer func() {
+			m.clusterManager.ReleaseLock()
+			m.saveRestartState()
+		}()
 	}
 
 	// Mark restart as in progress
@@ -374,35 +519,30 @@ func (m *Monitor) handleConnectivityFailure(downSites []string) {
 	// Check router uptime for power outage detection
 	// Done AFTER acquiring the lock so only the winning node hits the router
 	if m.config.Router.UptimeCheckEnabled {
-		routerUptime, powerOutageSuspected, err := GetRouterUptime(m.config.Router)
+		routerUptime, powerOutageSuspected, err := getRouterUptimeContext(m.ctx, m.config.Router)
 		if err != nil {
 			LogWarn("Failed to check router uptime: %v", err)
 		} else if powerOutageSuspected {
 			LogWarn("⚡ Power outage detected! Router uptime: %s", formatDuration(routerUptime))
-			LogWarn("Applying power loss delay (%d minutes) before attempting restart", 
+			LogWarn("Applying power loss delay (%d minutes) before attempting restart",
 				m.config.PowerLossRestartDelayMinutes)
-			
-			// Wait for the power loss delay
-			time.Sleep(time.Duration(m.config.PowerLossRestartDelayMinutes) * time.Minute)
-			
-			// Verify connectivity again after delay
-			LogInfo("Re-verifying connectivity after power loss delay...")
-			allSites := m.getAllSites()
-			verifyResult := VerifyConnectivityWithDNS(allSites, m.config.VerificationSiteCount, m.config, m.dnsCache)
-			
-			if !verifyResult.AllDown {
-				LogInfo("✅ Connectivity restored after power loss - no restart needed")
-				m.clearDowntimeSignature()
-				m.clearRetryScheduled()
+
+			if !m.stillDown(downSites, time.Duration(m.config.PowerLossRestartDelayMinutes)*time.Minute) {
 				return
 			}
-			
-			LogWarn("Connectivity still down after power loss delay - proceeding with restart")
 		}
 	}
 
+	if !m.canSendRestart() {
+		return
+	}
 	// Perform restart
 	m.performRestart("sites_down", downSites)
+}
+
+// Check again after login or token retrieval, which may outlast a lease.
+func (m *Monitor) canSendRestart() bool {
+	return !m.stopped() && !m.healthyPrimary() && (m.clusterManager == nil || m.clusterManager.isLockHeld())
 }
 
 // performRestart performs the router restart and verification
@@ -417,139 +557,150 @@ func (m *Monitor) performRestart(reason string, downSites []string) {
 		NodeID:    m.config.NodeID,
 	}
 
-	// Record event
-	event := EventRecord{
-		Timestamp: time.Now(),
-		EventType: EventRestartStarted,
-		Message:   fmt.Sprintf("Router restart initiated: %s", reason),
-	}
-	RecordEvent(m.state, event)
-
-	// Perform the restart
-	restartResult := RestartRouter(m.config.Router)
-	record.Success = restartResult.Success
-	record.Duration = restartResult.Duration
-
-	if !restartResult.Success {
-		record.Error = restartResult.Error.Error()
-		RecordRestartAttempt(m.state, record)
-
-		LogError("❌ Router restart failed: %v", restartResult.Error)
-
-		event := EventRecord{
-			Timestamp: time.Now(),
-			EventType: EventRestartFailed,
-			Message:   fmt.Sprintf("Router restart failed: %v", restartResult.Error),
-		}
-		RecordEvent(m.state, event)
-
-		// Note: RecordRestartAttempt already incremented ConsecutiveRestartFails
-		
-		// Check if we should retry
-		m.scheduleRetryIfNeeded()
+	// Fail closed if a crash would otherwise bypass the restart limits.
+	undo, err := reserveRestart(m.state, m.config.StateFilePath, record, m.retryDeadline(record.Timestamp))
+	if err != nil {
+		LogError("Cannot persist restart attempt, skipping router command: %v", err)
 		return
 	}
+	RecordEvent(m.state, EventRecord{
+		Timestamp: record.Timestamp, EventType: EventRestartStarted,
+		Message: fmt.Sprintf("Router restart initiated: %s", reason),
+	})
 
-	LogInfo("✅ Router restart command sent successfully")
-
-	// Verify restart success
-	allSites := m.getAllSites()
-	verifySuccess := VerifyRestartSuccess(allSites, m.config, m.dnsCache)
-
-	record.VerificationOK = verifySuccess
-	RecordRestartAttempt(m.state, record)
-
-	if verifySuccess {
-		LogInfo("🎉 Router restart completed successfully and verified!")
-
-		event := EventRecord{
-			Timestamp: time.Now(),
-			EventType: EventRestartCompleted,
-			Message:   "Router restart completed and verified successfully",
-			Duration:  restartResult.Duration,
+	result := m.restart(m.config.Router)
+	if errors.Is(result.Error, errRestartNotSent) {
+		undo()
+		m.saveRestartState()
+		LogInfo("Restart canceled before dispatch, restored previous retry budget")
+		return
+	}
+	record.Success = result.Success
+	record.Duration = result.Duration
+	if result.Success {
+		record.VerificationOK = verifyRestartSuccess(m.getVerificationSites(), m.config, m.ctx.Done(), func(site Site) PingResult {
+			return m.probe(site, m.config.PostRestartPingCount)
+		})
+		if !record.VerificationOK {
+			record.Error = "connectivity verification failed"
+			if m.stopped() {
+				record.Error = "verification interrupted by shutdown"
+			}
 		}
-		RecordEvent(m.state, event)
-		
-		// Reset backoff on success
-		m.resetBackoff()
-		m.clearDowntimeSignature()
+	} else if result.Error != nil {
+		record.Error = result.Error.Error()
 	} else {
-		LogWarn("⚠️  Router restart completed but verification failed")
-
-		event := EventRecord{
-			Timestamp: time.Now(),
-			EventType: EventRestartFailed,
-			Message:   "Router restart completed but connectivity not restored",
-		}
-		RecordEvent(m.state, event)
-
-		// Note: RecordRestartAttempt already incremented ConsecutiveRestartFails
-		
-		// Schedule retry
-		m.scheduleRetryIfNeeded()
+		record.Error = "router command failed"
 	}
 
-	// Save state after restart attempt
+	m.state.mu.Lock()
+	m.state.recordRestartLocked(record)
+	if failed := m.state.ConsecutiveRestartFails; failed > 0 && failed < m.config.RestartMaxRetries {
+		m.state.NextRetryAt = m.retryDeadline(record.Timestamp)
+	}
+	m.state.mu.Unlock()
+	m.saveRestartState()
+
+	if record.Success && record.VerificationOK {
+		RecordEvent(m.state, EventRecord{
+			Timestamp: time.Now(), EventType: EventRestartCompleted,
+			Message: "Router restart completed and verified successfully", Duration: result.Duration,
+		})
+		return
+	}
+	RecordEvent(m.state, EventRecord{
+		Timestamp: time.Now(), EventType: EventRestartFailed,
+		Message: fmt.Sprintf("Router restart failed: %s", record.Error),
+	})
+	m.scheduleRetryIfNeeded(downSites)
+}
+
+func (m *Monitor) retryDeadline(started time.Time) time.Time {
+	retryAt := time.Now().Add(time.Duration(m.config.RestartRetryDelayMinutes) * time.Minute)
+	cooldownEnd := started.Add(time.Duration(m.config.RestartCooldownMinutes) * time.Minute)
+	if cooldownEnd.After(retryAt) {
+		return cooldownEnd
+	}
+	return retryAt
+}
+
+func (m *Monitor) saveRestartState() {
 	if err := SaveState(m.state, m.config.StateFilePath); err != nil {
-		LogError("Failed to save state after restart: %v", err)
+		LogError("Failed to persist restart state: %v", err)
 	}
 }
 
-// scheduleRetryIfNeeded schedules a restart retry if within limits
-func (m *Monitor) scheduleRetryIfNeeded() {
-	m.state.mu.RLock()
-	consecutiveFails := m.state.ConsecutiveRestartFails
-	m.state.mu.RUnlock()
-
-	if consecutiveFails >= m.config.RestartMaxRetries {
-		LogError("🛑 Maximum restart retries reached (%d). Manual intervention required.", m.config.RestartMaxRetries)
+// Restore the timer only for an outage that still matches this configuration.
+// Otherwise normal monitoring must confirm the new set of affected sites.
+func (m *Monitor) restoreRetry() {
+	m.restartCoordinator.verificationMu.Lock()
+	defer m.restartCoordinator.verificationMu.Unlock()
+	recent := GetRecentRestarts(m.state, 1)
+	if len(recent) == 0 {
 		return
 	}
-
-	// Check if a retry is already scheduled
-	m.restartCoordinator.retryMu.Lock()
-	if m.restartCoordinator.retryScheduled {
-		// Check if the scheduled retry is still pending (less than retry delay ago)
-		retryDelay := time.Duration(m.config.RestartRetryDelayMinutes) * time.Minute
-		if time.Since(m.restartCoordinator.retryScheduledAt) < retryDelay {
-			m.restartCoordinator.retryMu.Unlock()
-			LogDebug("Retry already scheduled, skipping duplicate scheduling")
+	affected := recent[0].DownSites
+	if !m.hasAffectedPrimary(affected) || len(affected) < 2 || len(affected)-1 != min(len(m.config.Sites)-1, m.config.VerificationSiteCount) {
+		return
+	}
+	// A priority change can put a different site into the verification sample.
+	// Retry only if the saved set is still valid for a current primary.
+	sites := m.getVerificationSites()
+	for _, primary := range m.getPrimarySites() {
+		if !contains(affected, primary.Address) {
+			continue
+		}
+		matches := true
+		for _, other := range otherSites(sites, primary.Address)[:len(affected)-1] {
+			if !contains(affected, other.Address) {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			m.scheduleRetryIfNeeded(affected)
 			return
 		}
 	}
-	// Mark retry as scheduled
-	m.restartCoordinator.retryScheduled = true
-	m.restartCoordinator.retryScheduledAt = time.Now()
-	m.restartCoordinator.retryMu.Unlock()
+}
 
-	retryDelay := time.Duration(m.config.RestartRetryDelayMinutes) * time.Minute
-	LogInfo("⏳ Scheduling restart retry in %s (attempt %d/%d)",
-		formatDuration(retryDelay), consecutiveFails+1, m.config.RestartMaxRetries)
+// scheduleRetryIfNeeded runs under verificationMu, as do all changes to retryCancel.
+func (m *Monitor) scheduleRetryIfNeeded(downSites []string) {
+	m.state.mu.RLock()
+	consecutiveFails := m.state.ConsecutiveRestartFails
+	retryAt := m.state.NextRetryAt
+	m.state.mu.RUnlock()
 
-	// Schedule retry
-	go func() {
-		time.Sleep(retryDelay)
+	if consecutiveFails >= m.config.RestartMaxRetries {
+		LogError("Maximum restart attempts reached (%d). Waiting for connectivity to recover.", m.config.RestartMaxRetries)
+		return
+	}
+	if consecutiveFails == 0 || retryAt.IsZero() || m.stopped() || m.restartCoordinator.retryCancel != nil {
+		return
+	}
 
-		// Clear retry scheduled flag
-		m.restartCoordinator.retryMu.Lock()
-		m.restartCoordinator.retryScheduled = false
-		m.restartCoordinator.retryMu.Unlock()
+	LogInfo("Scheduling restart retry at %s (attempt %d/%d)", formatTimestamp(retryAt), consecutiveFails+1, m.config.RestartMaxRetries)
 
-		// Re-check if we still need to restart
-		allSites := m.getAllSites()
-		verifyResult := VerifyConnectivityWithDNS(allSites, m.config.VerificationSiteCount, m.config, m.dnsCache)
-
-		if verifyResult.AllDown {
-			LogInfo("Connectivity still down - attempting restart retry")
-			m.handleConnectivityFailure(verifyResult.DownSites)
-		} else {
-			LogInfo("✅ Connectivity restored - canceling scheduled retry")
-			// Reset consecutive fails since connectivity is restored
-			m.state.mu.Lock()
-			m.state.ConsecutiveRestartFails = 0
-			m.state.mu.Unlock()
+	cancel := make(chan struct{})
+	m.restartCoordinator.retryCancel = cancel
+	m.workers.Go(func() {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-cancel:
+			return
+		case <-time.After(time.Until(retryAt)):
 		}
-	}()
+		m.restartCoordinator.verificationMu.Lock()
+		defer m.restartCoordinator.verificationMu.Unlock()
+		if m.restartCoordinator.retryCancel != cancel {
+			return
+		}
+		m.restartCoordinator.retryCancel = nil
+		if !m.isRestartInProgress() && m.stillDown(downSites, 0) {
+			m.handleConnectivityFailure(downSites)
+		}
+	})
 }
 
 // stateSaverLoop periodically saves state
@@ -565,7 +716,7 @@ func (m *Monitor) stateSaverLoop() {
 			} else {
 				LogDebug("State saved successfully")
 			}
-		case <-m.stopChan:
+		case <-m.ctx.Done():
 			return
 		}
 	}
@@ -588,142 +739,61 @@ func (m *Monitor) getVerificationSites() []Site {
 	copy(sites, m.config.Sites)
 
 	// Sort by priority (higher priority first)
-	sort.Slice(sites, func(i, j int) bool {
+	sort.SliceStable(sites, func(i, j int) bool {
 		return sites[i].Priority > sites[j].Priority
 	})
 
 	return sites
 }
 
-func (m *Monitor) getAllSites() []Site {
-	return m.config.Sites
-}
-
-// dnsCacheCleanupLoop periodically cleans up expired DNS cache entries
-func (m *Monitor) dnsCacheCleanupLoop() {
-	ticker := time.NewTicker(30 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			m.dnsCache.CleanupExpired()
-		case <-m.stopChan:
-			return
-		}
-	}
-}
-
 // preResolveDNS pre-resolves DNS for all sites on startup
 func (m *Monitor) preResolveDNS() {
 	dnsHosts := make([]string, 0)
-	
+
 	// Collect all hostnames (not IPs)
 	for _, site := range m.config.Sites {
 		if net.ParseIP(site.Address) == nil {
 			dnsHosts = append(dnsHosts, site.Address)
 		}
 	}
-	
+
 	if len(dnsHosts) == 0 {
 		return
 	}
-	
+
 	LogInfo("🔍 Pre-resolving %d DNS hostnames...", len(dnsHosts))
 	startTime := time.Now()
-	
+
 	for _, hostname := range dnsHosts {
-		resolvedIP, _, err := m.dnsCache.Resolve(hostname)
+		if m.stopped() {
+			return
+		}
+		lookupCtx, cancel := context.WithTimeout(m.ctx, time.Duration(m.config.PingTimeoutSeconds)*time.Second)
+		resolvedIP, _, err := m.dnsCache.resolve(lookupCtx, hostname)
+		cancel()
 		if err != nil {
 			LogWarn("⚠️  Pre-resolution failed for %s: %v", hostname, err)
 		} else {
 			LogDebug("✓ Pre-resolved %s → %s", hostname, resolvedIP)
 		}
 	}
-	
+
 	duration := time.Since(startTime)
 	LogInfo("✅ Pre-resolved %d DNS hostnames in %v", len(dnsHosts), duration)
-}
-
-// createDowntimeSignature creates a unique signature for a downtime event
-func (m *Monitor) createDowntimeSignature(downSites []string) *DowntimeSignature {
-	// Sort sites for consistent hashing
-	sortedSites := make([]string, len(downSites))
-	copy(sortedSites, downSites)
-	sort.Strings(sortedSites)
-	
-	// Create hash of down sites
-	hash := sha256.Sum256([]byte(strings.Join(sortedSites, ",")))
-	hashStr := fmt.Sprintf("%x", hash[:8]) // Use first 8 bytes for brevity
-	
-	// Round time to nearest minute for deduplication window
-	now := time.Now().Truncate(time.Minute)
-	
-	return &DowntimeSignature{
-		DetectedAt:    now,
-		DownSitesHash: hashStr,
-	}
-}
-
-// shouldHandleFailure checks if this failure should be handled (deduplication)
-func (m *Monitor) shouldHandleFailure(signature *DowntimeSignature) bool {
-	m.restartCoordinator.signatureMu.Lock()
-	defer m.restartCoordinator.signatureMu.Unlock()
-	
-	// If no previous signature, this is the first handler
-	if m.restartCoordinator.lastHandledSignature == nil {
-		m.restartCoordinator.lastHandledSignature = signature
-		return true
-	}
-	
-	lastSig := m.restartCoordinator.lastHandledSignature
-	
-	// If signature matches (same sites, within same minute), deduplicate
-	if lastSig.DownSitesHash == signature.DownSitesHash {
-		// Allow new handling if more than 5 minutes have passed (for retries)
-		if time.Since(lastSig.DetectedAt) < 5*time.Minute {
-			return false
-		}
-	}
-	
-	// Different signature or enough time has passed, allow handling
-	m.restartCoordinator.lastHandledSignature = signature
-	return true
-}
-
-// clearDowntimeSignature clears the last handled signature (on success)
-func (m *Monitor) clearDowntimeSignature() {
-	m.restartCoordinator.signatureMu.Lock()
-	defer m.restartCoordinator.signatureMu.Unlock()
-	m.restartCoordinator.lastHandledSignature = nil
 }
 
 // isRestartInProgress checks if a restart is currently in progress
 func (m *Monitor) isRestartInProgress() bool {
 	m.restartCoordinator.restartMu.RLock()
 	defer m.restartCoordinator.restartMu.RUnlock()
-	
-	if !m.restartCoordinator.restartActive {
-		return false
-	}
-	
-	// Consider restart stale if more than 10 minutes have passed
-	if time.Since(m.restartCoordinator.restartStartedAt) > 10*time.Minute {
-		return false
-	}
-	
-	return true
+
+	return m.restartCoordinator.restartActive || (m.clusterManager != nil && m.clusterManager.isRestartActive())
 }
 
-// setRestartInProgress sets the restart-in-progress flag
 func (m *Monitor) setRestartInProgress(active bool) {
 	m.restartCoordinator.restartMu.Lock()
 	defer m.restartCoordinator.restartMu.Unlock()
-	
 	m.restartCoordinator.restartActive = active
-	if active {
-		m.restartCoordinator.restartStartedAt = time.Now()
-	}
 }
 
 // calculateBackoffDelay calculates exponential backoff delay based on consecutive failures
@@ -732,37 +802,17 @@ func (m *Monitor) calculateBackoffDelay() time.Duration {
 	m.state.mu.RLock()
 	consecutiveFailures := m.state.ConsecutiveRestartFails
 	m.state.mu.RUnlock()
-	
+
 	// No backoff on first attempt
-	if consecutiveFailures == 0 {
+	if consecutiveFailures <= 0 {
 		return 0
 	}
-	
+
 	// Exponential backoff: 30s, 60s, 120s, 240s, max 5 minutes
+	if consecutiveFailures >= 5 {
+		return 5 * time.Minute
+	}
 	baseDelay := 30 * time.Second
 	multiplier := 1 << (consecutiveFailures - 1) // 2^(n-1)
-	delay := baseDelay * time.Duration(multiplier)
-	
-	maxDelay := 5 * time.Minute
-	if delay > maxDelay {
-		delay = maxDelay
-	}
-	
-	return delay
+	return baseDelay * time.Duration(multiplier)
 }
-
-// resetBackoff resets the backoff counter after success
-// Note: The counter is reset via RecordRestartAttempt on success
-func (m *Monitor) resetBackoff() {
-	// State's ConsecutiveRestartFails is already reset by RecordRestartAttempt
-	// Also clear any pending retry
-	m.clearRetryScheduled()
-}
-
-// clearRetryScheduled clears the retry scheduled flag
-func (m *Monitor) clearRetryScheduled() {
-	m.restartCoordinator.retryMu.Lock()
-	m.restartCoordinator.retryScheduled = false
-	m.restartCoordinator.retryMu.Unlock()
-}
-
