@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -35,7 +34,7 @@ type Config struct {
 	ClusterEnabled            bool     `json:"cluster_enabled"`
 	NodeID                    string   `json:"node_id"`              // Unique identifier for this node
 	ClusterNodes              []string `json:"cluster_nodes"`        // List of other node URLs (http://ip:port)
-	ClusterAllNodeIDs         []string `json:"cluster_all_node_ids"` // List of ALL node IDs in cluster for stagger calculation (optional)
+	ClusterAllNodeIDs         []string `json:"cluster_all_node_ids"` // Optional peer validation, required for staggering with peers
 	ClusterAPIPort            int      `json:"cluster_api_port"`
 	ClusterAPIListen          string   `json:"cluster_api_listen"`
 	ClusterLockTimeoutSeconds int      `json:"cluster_lock_timeout_seconds"` // How long a lock is valid
@@ -165,18 +164,17 @@ func loadConfig(filename string) (Config, error) {
 		}
 	}
 
-	configPath, err := filepath.Abs(filename)
+	// Stat the same paths used by ReadFile and Rename. Cleaning ".." before
+	// resolving a symlink can point at an entirely different directory.
+	configInfo, err := os.Stat(filename)
 	if err != nil {
 		return config, err
 	}
-	statePath, err := filepath.Abs(config.StateFilePath)
-	if err != nil {
+	stateInfo, err := os.Stat(config.StateFilePath)
+	if err != nil && !os.IsNotExist(err) {
 		return config, err
 	}
-	// Relative paths through symlinked directories can name the same file.
-	configInfo, configErr := os.Stat(configPath)
-	stateInfo, stateErr := os.Stat(statePath)
-	if configPath == statePath || (configErr == nil && stateErr == nil && os.SameFile(configInfo, stateInfo)) {
+	if err == nil && os.SameFile(configInfo, stateInfo) {
 		return config, fmt.Errorf("state_file_path would overwrite the configuration")
 	}
 	return config, nil
@@ -187,6 +185,12 @@ func validHTTPURL(raw string) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
 		return false
 	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsUnspecified() {
+		return false
+	}
+	if strings.Contains(u.Hostname(), ":") && !strings.HasPrefix(u.Host, "[") {
+		return false
+	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.Atoi(port)
 		return err == nil && n > 0 && n <= 65535
@@ -194,18 +198,28 @@ func validHTTPURL(raw string) bool {
 	return true
 }
 
-func sameOrigin(first, second *url.URL) bool {
-	port := func(u *url.URL) string {
-		if u.Port() != "" {
-			return u.Port()
-		}
-		if u.Scheme == "https" {
-			return "443"
-		}
-		return "80"
+func httpPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return strings.TrimLeft(port, "0")
 	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+func sameOrigin(first, second *url.URL) bool {
 	return first.Scheme == second.Scheme && strings.EqualFold(first.Hostname(), second.Hostname()) &&
-		port(first) == port(second)
+		httpPort(first) == httpPort(second)
+}
+
+// Use equivalent addresses when detecting duplicates or blocking restarts.
+// Redirect authorization still uses the original hostname.
+func canonicalTarget(address string) string {
+	if ip := net.ParseIP(address); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(strings.TrimSuffix(address, "."))
 }
 
 // Fragments are not sent to routers. Equivalent request URLs can also have
@@ -213,7 +227,8 @@ func sameOrigin(first, second *url.URL) bool {
 func sameHTTPEndpoint(first, second string) bool {
 	a, errA := url.Parse(first)
 	b, errB := url.Parse(second)
-	if errA != nil || errB != nil || !sameOrigin(a, b) {
+	if errA != nil || errB != nil || a.Scheme != b.Scheme || httpPort(a) != httpPort(b) ||
+		canonicalTarget(a.Hostname()) != canonicalTarget(b.Hostname()) {
 		return false
 	}
 	if path.Clean("/"+a.Path) != path.Clean("/"+b.Path) {
@@ -227,13 +242,13 @@ func targetsGETRestart(raw string, router RouterConfig) bool {
 		return false
 	}
 	u, err := url.Parse(raw)
-	return err == nil && routerEndpoint(u, router.RestartURL)
+	return err == nil && restartEndpoint(u, router)
 }
 
 // Reject malformed targets before bad addresses can look like an outage.
 func validTarget(address string) bool {
-	if net.ParseIP(address) != nil {
-		return true
+	if ip := net.ParseIP(address); ip != nil {
+		return !ip.IsUnspecified()
 	}
 	host := strings.TrimSuffix(address, ".")
 	if len(host) > 253 || strings.Trim(host, "0123456789.") == "" {
@@ -344,10 +359,10 @@ func ValidateConfig(config Config) error {
 		if config.ClusterStaggerSeconds < 0 {
 			errors = append(errors, "cluster_stagger_seconds cannot be negative")
 		}
-		if config.ClusterStaggerSeconds > 0 && len(config.ClusterNodes) > 0 {
-			ids := config.ClusterAllNodeIDs
+		ids := config.ClusterAllNodeIDs
+		if len(ids) > 0 || (config.ClusterStaggerSeconds > 0 && len(config.ClusterNodes) > 0) {
 			if len(ids) != len(config.ClusterNodes)+1 || !contains(ids, config.NodeID) {
-				errors = append(errors, "cluster_all_node_ids must include this node and all peers when staggering is enabled")
+				errors = append(errors, "cluster_all_node_ids must include this node and all peers")
 			}
 			for i, id := range ids {
 				if strings.TrimSpace(id) == "" || contains(ids[:i], id) {
@@ -414,10 +429,7 @@ func ValidateConfig(config Config) error {
 		if !validTarget(site.Address) {
 			errors = append(errors, fmt.Sprintf("sites[%d].address must be an IP address or hostname", i))
 		}
-		addr := strings.ToLower(strings.TrimSuffix(site.Address, "."))
-		if ip := net.ParseIP(site.Address); ip != nil {
-			addr = ip.String()
-		}
+		addr := canonicalTarget(site.Address)
 		if siteAddrs[addr] {
 			errors = append(errors, fmt.Sprintf("duplicate site address: %s", site.Address))
 		}

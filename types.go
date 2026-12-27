@@ -43,6 +43,11 @@ type SiteState struct {
 	IsDown        bool      `json:"is_down"`         // Current up/down status
 	DownSince     time.Time `json:"down_since"`      // When it went down (for tracking)
 	LastCheckTime time.Time `json:"last_check_time"` // When last checked (to detect staleness)
+
+	// A later failed sample must not erase recent proof of connectivity.
+	// Keep this in memory so it cannot carry over from a previous service run.
+	lastSuccess time.Time
+	successes   uint64
 }
 
 // SiteStats tracks runtime statistics (in-memory only, NOT persisted)
@@ -247,7 +252,7 @@ type RestartCoordinator struct {
 	restartActive bool
 	restartMu     sync.RWMutex
 
-	// Closed on recovery to cancel the pending timer. Protected by verificationMu.
+	// Closed on recovery to cancel the pending timer. Protected by the monitor's state.mu.
 	retryCancel chan struct{}
 
 	// Verification mutex - prevents parallel verification runs

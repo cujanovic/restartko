@@ -111,6 +111,53 @@ func TestStatePathAliasingConfig(t *testing.T) {
 	}
 }
 
+func TestStatePathThroughSymlinkParent(t *testing.T) {
+	dir := t.TempDir()
+	deep := filepath.Join(dir, "nested", "deep")
+	if err := os.MkdirAll(deep, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(deep, filepath.Join(dir, "link")); err != nil {
+		t.Skip(err)
+	}
+	filename := filepath.Join(dir, "nested", "config.json")
+	// The OS resolves link before "..". filepath.Clean would drop both.
+	alias := filepath.Join(dir, "link") + "/../config.json"
+	data, err := json.Marshal(Config{StateFilePath: alias})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filename, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(filename); err == nil || !strings.Contains(err.Error(), "overwrite") {
+		t.Fatalf("state could overwrite the configuration: %v", err)
+	}
+}
+
+func TestOptionalClusterMembership(t *testing.T) {
+	c, err := loadConfig("config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ClusterEnabled, c.NodeID = true, "one"
+	c.ClusterAPIPort, c.ClusterAPIListen = 8080, ":8080"
+	c.ClusterStaggerSeconds = 0
+	c.ClusterNodes = []string{"http://peer:8080"}
+	for _, ids := range [][]string{nil, {"two", "one"}} {
+		c.ClusterAllNodeIDs = ids
+		if err := ValidateConfig(c); err != nil {
+			t.Errorf("valid membership %v rejected: %v", ids, err)
+		}
+	}
+	for _, ids := range [][]string{{"one"}, {"one", "one"}, {"other", "two"}, {"one", " "}} {
+		c.ClusterAllNodeIDs = ids
+		if err := ValidateConfig(c); err == nil || !strings.Contains(err.Error(), "cluster_all_node_ids") {
+			t.Errorf("invalid membership %v accepted", ids)
+		}
+	}
+}
+
 func TestDurationLimits(t *testing.T) {
 	c, err := loadConfig("config.json")
 	if err != nil {
@@ -142,10 +189,26 @@ func TestTargetAddresses(t *testing.T) {
 			t.Errorf("rejected %q", addr)
 		}
 	}
-	for _, addr := range []string{"999.0.0.1", "http://example.org", "host:8080", "host with spaces", "one..two", ".", "abc?x", "foo#bar"} {
+	for _, addr := range []string{"0.0.0.0", "::", "::ffff:0.0.0.0", "999.0.0.1", "http://example.org", "host:8080", "host with spaces", "one..two", ".", "abc?x", "foo#bar"} {
 		if validTarget(addr) {
 			t.Errorf("accepted %q", addr)
 		}
+	}
+}
+
+func TestHTTPDestinations(t *testing.T) {
+	for _, endpoint := range []string{"http://0.0.0.0/", "http://[::]/", "http://::1/", "http://2001:db8::1/"} {
+		if validHTTPURL(endpoint) {
+			t.Errorf("accepted invalid HTTP destination %s", endpoint)
+		}
+	}
+	c := RouterConfig{RestartURL: "http://[::1]/restart", RestartMethod: "GET"}
+	if !targetsGETRestart("http://[0:0:0:0:0:0:0:1]:080/restart", c) {
+		t.Error("missed equivalent IPv6 restart URL")
+	}
+	c.RestartURL = "http://router.local/restart"
+	if !targetsGETRestart("http://router.local.:080/restart", c) {
+		t.Error("missed equivalent hostname restart URL")
 	}
 }
 

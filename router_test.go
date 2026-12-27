@@ -347,6 +347,8 @@ func TestLoginDoesNotRetryRejectedCredentials(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		// Even a truncated 401 response is a definitive rejection.
+		w.Header().Set("Content-Length", "100")
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer server.Close()
@@ -396,5 +398,83 @@ func TestRouterCancellationAfterDispatch(t *testing.T) {
 	result := restartRouterContext(ctx, cfg, func() bool { return true })
 	if !errors.Is(result.Error, context.Canceled) || errors.Is(result.Error, errRestartNotSent) {
 		t.Fatalf("cancellation after dispatch misclassified: %v", result.Error)
+	}
+}
+
+func TestRestartPostDisconnectWithIdempotencyHeader(t *testing.T) {
+	var commands atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		if r.URL.Path != "/restart" || commands.Add(1) > 1 {
+			return
+		}
+		// The router accepted the command and disconnected without replying.
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		conn.Close()
+	}))
+	defer server.Close()
+	cfg := RouterConfig{LoginURL: server.URL + "/login", RestartURL: server.URL + "/restart", RestartMethod: "POST",
+		RestartFormFields: map[string]string{"action": "reboot"}, CustomHeaders: map[string]string{"Idempotency-Key": "example"}}
+	client := server.Client()
+	if err := loginRouterHTTP(client, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := sendRestartCommandHTTP(client, cfg, ""); err == nil || commands.Load() != 1 {
+		t.Fatalf("got %d commands after disconnect, err=%v", commands.Load(), err)
+	}
+}
+
+func TestRestartRedirectWithDuplicateRoutingKey(t *testing.T) {
+	var commands atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if commands.Add(1) == 1 {
+			http.Redirect(w, r, "/action?op=reboot&op=x", http.StatusFound)
+		}
+	}))
+	defer server.Close()
+	cfg := RouterConfig{RestartURL: server.URL + "/action?op=reboot", RestartMethod: "GET"}
+	err := sendRestartCommandHTTP(server.Client(), cfg, "")
+	if !errors.Is(err, errUnsafeRedirect) || commands.Load() != 1 {
+		t.Fatalf("got %d commands, err=%v", commands.Load(), err)
+	}
+}
+
+func TestRouterEndpointAfterHTTPSUpgrade(t *testing.T) {
+	cfg := RouterConfig{RestartURL: "http://router:80/action?op=reboot", RestartMethod: "GET"}
+	for endpoint, want := range map[string]bool{
+		"https://router/action?op=reboot":               true,
+		"https://router:443/action?op=status&op=reboot": true,
+		"https://router/action?op=status":               false,
+		"https://router:8443/action?op=reboot":          false,
+		"https://other/action?op=reboot":                false,
+	} {
+		if got := targetsGETRestart(endpoint, cfg); got != want {
+			t.Errorf("endpoint %s: got %t, want %t", endpoint, got, want)
+		}
+	}
+}
+
+func TestGETRestartWithOverriddenQuery(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			http.Redirect(w, r, r.URL.RequestURI(), http.StatusFound)
+		}
+	}))
+	defer server.Close()
+	cfg := RouterConfig{
+		RestartMethod: "GET", RestartURL: server.URL + "/action?op=placeholder&token=old",
+		RestartFormFields: map[string]string{"op": "reboot"}, CSRFEnabled: true, CSRFTokenField: "token",
+	}
+	if !targetsGETRestart(server.URL+"/action?op=reboot&token=new", cfg) || targetsGETRestart(server.URL+"/action?op=status", cfg) {
+		t.Error("did not distinguish the effective reboot and status actions")
+	}
+	err := sendRestartCommandHTTP(server.Client(), cfg, "new")
+	if !errors.Is(err, errUnsafeRedirect) || calls.Load() != 1 {
+		t.Fatalf("got %d commands with a refreshed token, err=%v", calls.Load(), err)
 	}
 }

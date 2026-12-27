@@ -13,6 +13,14 @@ import (
 	"time"
 )
 
+// Only the configured peer endpoint may receive a lease or cast a vote.
+var clusterHTTPClient = &http.Client{
+	Timeout: 5 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 // ClusterManager manages cluster coordination
 type ClusterManager struct {
 	config        Config
@@ -174,17 +182,18 @@ func (cm *ClusterManager) checkClusterHealth() {
 	cm.clusterStatus.mu.Unlock()
 }
 
+func (cm *ClusterManager) validPeerID(id string) bool {
+	ids := cm.config.ClusterAllNodeIDs
+	return strings.TrimSpace(id) != "" && id != cm.config.NodeID && (len(ids) == 0 || contains(ids, id))
+}
+
 // checkNodeHealth checks if a node is healthy
 func (cm *ClusterManager) checkNodeHealth(nodeURL string) bool {
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-	}
-
 	req, err := http.NewRequestWithContext(cm.ctx, http.MethodGet, nodeURL+"/health", nil)
 	if err != nil {
 		return false
 	}
-	resp, err := client.Do(req)
+	resp, err := clusterHTTPClient.Do(req)
 	if err != nil {
 		return false
 	}
@@ -199,7 +208,7 @@ func (cm *ClusterManager) checkNodeHealth(nodeURL string) bool {
 		return false
 	}
 
-	return healthResp.Healthy
+	return healthResp.Healthy && cm.validPeerID(healthResp.NodeID)
 }
 
 func (lock *ClusterLock) active(now time.Time) bool {
@@ -395,11 +404,19 @@ func (cm *ClusterManager) releaseLocks() {
 		close(cm.leaseStop)
 		cm.leaseStop = nil
 	}
+	// Stop cancels cm.ctx before cleanup. Give all peers one shared timeout
+	// so a slow release cannot delay another peer's cooldown past its lease.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(cm.ctx), clusterHTTPClient.Timeout)
+	var releases sync.WaitGroup
 	for _, address := range cm.lockedPeers {
-		if err := cm.releaseLockOnNode(address, cooldownEnd); err != nil {
-			LogWarn("Failed to release lock on node %s: %v", address, err)
-		}
+		releases.Go(func() {
+			if err := cm.releaseLockOnNode(ctx, address, cooldownEnd); err != nil {
+				LogWarn("Failed to release lock on node %s: %v", address, err)
+			}
+		})
 	}
+	releases.Wait()
+	cancel()
 	cm.lockedPeers = nil
 	cm.releaseLocalLock()
 }
@@ -446,7 +463,6 @@ func (cm *ClusterManager) releaseLocalLock() {
 // Measure the timeout from before the request to avoid clock skew and ensure
 // time spent waiting on the network cannot extend a grant.
 func (cm *ClusterManager) requestLockFromNode(nodeURL string, request LockRequest) (string, time.Time, error) {
-	client := &http.Client{Timeout: 5 * time.Second}
 	data, err := json.Marshal(request)
 	if err != nil {
 		return "", time.Time{}, err
@@ -457,7 +473,7 @@ func (cm *ClusterManager) requestLockFromNode(nodeURL string, request LockReques
 	}
 	req.Header.Set("Content-Type", "application/json")
 	sent := time.Now()
-	resp, err := client.Do(req)
+	resp, err := clusterHTTPClient.Do(req)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -470,7 +486,7 @@ func (cm *ClusterManager) requestLockFromNode(nodeURL string, request LockReques
 		return "", time.Time{}, fmt.Errorf("failed to decode response: %w", err)
 	}
 	if !reply.Success || !reply.Locked || reply.LockedBy != request.NodeID ||
-		reply.LeaseID != request.LeaseID || reply.NodeID == "" || reply.LeaseSeconds <= 0 ||
+		reply.LeaseID != request.LeaseID || !cm.validPeerID(reply.NodeID) || reply.LeaseSeconds <= 0 ||
 		int64(reply.LeaseSeconds) > (1<<63-1)/int64(time.Second) {
 		return "", time.Time{}, fmt.Errorf("peer did not confirm lock ownership")
 	}
@@ -484,11 +500,7 @@ type lockRelease struct {
 }
 
 // releaseLockOnNode reports a relative delay to avoid comparing clocks.
-func (cm *ClusterManager) releaseLockOnNode(nodeURL string, cooldownEnd time.Time) error {
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-	}
-
+func (cm *ClusterManager) releaseLockOnNode(ctx context.Context, nodeURL string, cooldownEnd time.Time) error {
 	request := lockRelease{NodeID: cm.config.NodeID, LeaseID: cm.localLease}
 	if remaining := time.Until(cooldownEnd); remaining > 0 {
 		request.CooldownSeconds = int64((remaining-1)/time.Second) + 1
@@ -499,7 +511,12 @@ func (cm *ClusterManager) releaseLockOnNode(nodeURL string, cooldownEnd time.Tim
 		return fmt.Errorf("failed to marshal request: %v", err)
 	}
 
-	resp, err := client.Post(nodeURL+"/lock/release", "application/json", bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, nodeURL+"/lock/release", bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("creating release request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := clusterHTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("request failed: %v", err)
 	}
@@ -507,6 +524,13 @@ func (cm *ClusterManager) releaseLockOnNode(nodeURL string, cooldownEnd time.Tim
 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("release failed with status: %d", resp.StatusCode)
+	}
+	var reply APIResponse
+	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
+		return fmt.Errorf("failed to decode release response: %w", err)
+	}
+	if !reply.Success {
+		return fmt.Errorf("peer did not confirm lock release")
 	}
 
 	return nil
@@ -571,7 +595,7 @@ func (cm *ClusterManager) handleLockAcquire(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if strings.TrimSpace(request.NodeID) == "" || request.NodeID == cm.config.NodeID {
+	if !cm.validPeerID(request.NodeID) {
 		http.Error(w, "Invalid peer node ID", http.StatusBadRequest)
 		return
 	}
@@ -656,7 +680,7 @@ func (cm *ClusterManager) handleLockRelease(w http.ResponseWriter, r *http.Reque
 	}
 
 	nodeID := request.NodeID
-	if strings.TrimSpace(nodeID) == "" || nodeID == cm.config.NodeID {
+	if !cm.validPeerID(nodeID) {
 		http.Error(w, "Invalid peer node ID", http.StatusBadRequest)
 		return
 	}

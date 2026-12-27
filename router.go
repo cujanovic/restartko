@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -318,6 +319,39 @@ func routerRequest(method, endpoint string, fields url.Values, headers map[strin
 	return req, nil
 }
 
+func routerHTTPSUpgrade(from, to *url.URL) bool {
+	return from.Scheme == "http" && to.Scheme == "https" &&
+		strings.EqualFold(from.Hostname(), to.Hostname()) &&
+		httpPort(from) == "80" && httpPort(to) == "443"
+}
+
+// GET form fields can replace routing parameters already in restart_url.
+// Guard both the configured action and the one actually sent. A refreshed
+// CSRF token is not part of the action's identity.
+func restartEndpoint(destination *url.URL, config RouterConfig) bool {
+	if routerEndpoint(destination, config.RestartURL) {
+		return true
+	}
+	if !strings.EqualFold(config.RestartMethod, http.MethodGet) || (len(config.RestartFormFields) == 0 && !config.CSRFEnabled) {
+		return false
+	}
+	target, err := url.Parse(config.RestartURL)
+	if err != nil {
+		return false
+	}
+	query := target.Query()
+	for key, value := range config.RestartFormFields {
+		if query.Has(key) {
+			query.Set(key, value)
+		}
+	}
+	if config.CSRFEnabled {
+		query.Del(cmp.Or(config.CSRFTokenField, "csrftoken"))
+	}
+	target.RawQuery = query.Encode()
+	return routerEndpoint(destination, target.String())
+}
+
 // A destination may include extra query fields such as a CSRF token or
 // a login error. Match the routing parameters configured for the endpoint.
 func routerEndpoint(destination *url.URL, endpoint string) bool {
@@ -330,11 +364,16 @@ func routerEndpoint(destination *url.URL, endpoint string) bool {
 	}
 	query := destination.Query()
 	for key, values := range target.Query() {
-		if !slices.Equal(query[key], values) {
+		// Different routers use the first or last duplicate value. Extra
+		// values must not disguise a redirect back to the same action.
+		if !slices.ContainsFunc(values, func(v string) bool { return slices.Contains(query[key], v) }) {
 			return false
 		}
 	}
 	base := *destination
+	if routerHTTPSUpgrade(target, destination) {
+		base.Scheme, base.Host = target.Scheme, target.Host
+	}
 	base.RawQuery = target.RawQuery
 	return sameHTTPEndpoint(base.String(), endpoint)
 }
@@ -343,22 +382,19 @@ func routerEndpoint(destination *url.URL, endpoint string) bool {
 // Login, uptime and token requests must never issue a restart via redirect.
 func doRouterRequest(ctx context.Context, client *http.Client, req *http.Request, config RouterConfig, operation string) (*http.Response, error) {
 	if operation != "restart" && req.Method == http.MethodGet && strings.EqualFold(config.RestartMethod, http.MethodGet) &&
-		routerEndpoint(req.URL, config.RestartURL) {
+		restartEndpoint(req.URL, config) {
 		return nil, fmt.Errorf("%w: %s targets restart URL", errRequestRejected, operation)
 	}
 	safe := *client
 	safe.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		previous := via[len(via)-1].URL
-		upgrade := previous.Scheme == "http" && next.URL.Scheme == "https" &&
-			strings.EqualFold(previous.Hostname(), next.URL.Hostname()) &&
-			(previous.Port() == "" || previous.Port() == "80") && (next.URL.Port() == "" || next.URL.Port() == "443")
-		if len(via) >= 10 || next.URL.User != nil || (!sameOrigin(previous, next.URL) && !upgrade) {
+		if len(via) >= 10 || next.URL.User != nil || (!sameOrigin(previous, next.URL) && !routerHTTPSUpgrade(previous, next.URL)) {
 			return errUnsafeRedirect
 		}
 		if operation == "restart" && next.Method != http.MethodGet {
 			return fmt.Errorf("%w: refusing to replay restart", errUnsafeRedirect)
 		}
-		if (next.Method == http.MethodPost || strings.EqualFold(config.RestartMethod, http.MethodGet)) && routerEndpoint(next.URL, config.RestartURL) {
+		if (next.Method == http.MethodPost || strings.EqualFold(config.RestartMethod, http.MethodGet)) && restartEndpoint(next.URL, config) {
 			return fmt.Errorf("%w: redirect to restart endpoint", errUnsafeRedirect)
 		}
 		if operation != "login" && routerEndpoint(next.URL, config.LoginURL) {
@@ -373,9 +409,9 @@ func doRouterRequest(ctx context.Context, client *http.Client, req *http.Request
 		}
 		return nil
 	}
-	if operation == "restart" && req.Method == http.MethodGet {
-		// net/http may transparently replay a GET on a stale pooled connection.
-		// Use a fresh connection for this non-idempotent request.
+	if operation == "restart" {
+		// On reused connections net/http may replay a GET, or even a POST
+		// carrying a custom Idempotency-Key or X-Idempotency-Key header.
 		safe.CloseIdleConnections()
 	}
 	return safe.Do(req.WithContext(ctx))
@@ -422,15 +458,13 @@ func loginRouterHTTPContext(ctx context.Context, client *http.Client, config Rou
 	}
 	defer resp.Body.Close()
 
-	// Read response body (some routers require this)
-	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-		return fmt.Errorf("failed to read login response: %w", err)
-	}
-
-	// Redirects have already been followed. Rejected credentials should not
-	// cause further immediate logins that risk an account lockout.
+	// A truncated error body must not turn a definitive rejection into a
+	// retryable read error and risk an account lockout.
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 		return fmt.Errorf("%w: HTTP %d", errRequestRejected, resp.StatusCode)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return fmt.Errorf("failed to read login response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("login failed with status code: %d", resp.StatusCode)
@@ -562,11 +596,7 @@ func sendRestartCommandHTTPContext(ctx context.Context, client *http.Client, con
 
 	// A fresh token takes precedence over static form fields.
 	if csrfToken != "" {
-		csrfFieldName := config.CSRFTokenField
-		if csrfFieldName == "" {
-			csrfFieldName = "csrftoken" // Default field name
-		}
-		formData.Set(csrfFieldName, csrfToken)
+		formData.Set(cmp.Or(config.CSRFTokenField, "csrftoken"), csrfToken)
 	}
 
 	req, err := routerRequest(config.RestartMethod, config.RestartURL, formData, config.CustomHeaders)

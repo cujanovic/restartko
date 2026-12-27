@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"time"
 )
+
+var errUnusableAddress = errors.New("no usable destination IP address")
 
 // DNSCacheEntry holds cached DNS resolution with expiry
 type DNSCacheEntry struct {
@@ -46,7 +49,10 @@ func (dc *DNSCache) resolve(ctx context.Context, address string) (string, bool, 
 		return "", false, ctx.Err()
 	}
 	// Check if it's already an IP address
-	if net.ParseIP(address) != nil {
+	if ip := net.ParseIP(address); ip != nil {
+		if ip.IsUnspecified() {
+			return "", false, errUnusableAddress
+		}
 		// It's an IP, no DNS needed
 		return address, false, nil
 	}
@@ -60,11 +66,34 @@ func (dc *DNSCache) resolve(ctx context.Context, address string) (string, bool, 
 	dc.mu.RUnlock()
 
 	ips, err := dc.lookup(ctx, "ip", address)
-	if ctx.Err() == context.Canceled {
-		return "", false, ctx.Err()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr == context.Canceled {
+			return "", false, ctxErr
+		}
+		err = ctxErr
 	}
 	if err == nil && len(ips) == 0 {
 		err = &net.DNSError{Err: "no IP addresses found", Name: address, IsNotFound: true}
+	}
+	var resolvedIP string
+	if err == nil {
+		// An unspecified destination can reach the local machine. Prefer a
+		// usable IPv4 answer, keeping the first usable IPv6 as a fallback.
+		for _, ip := range ips {
+			if ip.To16() == nil || ip.IsUnspecified() {
+				continue
+			}
+			if ip.To4() != nil {
+				resolvedIP = ip.String()
+				break
+			}
+			if resolvedIP == "" {
+				resolvedIP = ip.String()
+			}
+		}
+		if resolvedIP == "" {
+			err = errUnusableAddress
+		}
 	}
 	if err != nil {
 		if cached := dc.GetCachedIP(address); cached != "" {
@@ -72,20 +101,6 @@ func (dc *DNSCache) resolve(ctx context.Context, address string) (string, bool, 
 			return cached, false, nil
 		}
 		return "", false, err
-	}
-
-	// Use first IPv4 address (prefer IPv4 for ICMP ping compatibility)
-	var resolvedIP string
-	for _, ip := range ips {
-		if ip.To4() != nil {
-			resolvedIP = ip.String()
-			break
-		}
-	}
-
-	// If no IPv4, use first IPv6
-	if resolvedIP == "" {
-		resolvedIP = ips[0].String()
 	}
 
 	// Another monitor may have refreshed this entry while the lookup ran.

@@ -229,7 +229,7 @@ For **generic HTTP routers**:
 - `ping_timeout_seconds` - Reply window after the final packet in each batch (default 10 seconds). Packets are sent one second apart.
 - `verification_site_count` - Number of other sites to check after a failed ping, in descending priority order (default: 3)
 
-A site is reachable when packet loss is below 50%. A local socket error makes a check inconclusive. A successful primary check within the last monitoring interval also blocks a restart, even if the primary falls outside the verification sample.
+A site is reachable when packet loss is below 50%. A local socket error or an incomplete batch of outgoing pings makes a check inconclusive. A successful primary check blocks a restart for one monitoring interval, even if a later probe fails or the primary falls outside the verification sample.
 
 ### Restart Settings
 
@@ -274,8 +274,8 @@ Enable cluster mode to run multiple instances with coordination:
 
 - `cluster_enabled` - Enable cluster coordination (default: false)
 - `node_id` - Unique identifier for this node
-- `cluster_nodes` - List of other node URLs (for health checks and locking)
-- `cluster_all_node_ids` - **List of ALL node IDs in the cluster** (required for stagger calculation - must be identical on all nodes)
+- `cluster_nodes` lists the other nodes’ direct API URLs. Health checks and lock requests reject redirects.
+- `cluster_all_node_ids` is required when staggering checks across peers. If supplied, it must include this node and every peer exactly once. RestartKO checks peer IDs against this list even when staggering is off.
 - `cluster_api_port` - Port for cluster API
 - `cluster_api_listen` - Listen address for API (default: "0.0.0.0:8080")
 - `cluster_lock_timeout_seconds` - Lock expiry time (default: 300)
@@ -295,6 +295,7 @@ Enable cluster mode to run multiple instances with coordination:
 Benefits:
 - Reduces DNS lookup overhead
 - Keeps the last resolved IP for each configured host in memory if a refresh fails. An expired entry triggers a new lookup on the next check.
+- Ignores unspecified destinations such as `0.0.0.0` and `::`. If DNS returns only unusable addresses and there is no cached IP, the check is inconclusive.
 - Detects DDNS IP changes
 - Pre-resolves hostnames on startup
 
@@ -1192,7 +1193,7 @@ Cluster mode allows multiple RestartKO instances to run simultaneously while ens
 }
 ```
 
-**Important:** The `cluster_all_node_ids` array must contain ALL node IDs in your cluster and must be **identical on every node**. This is used to calculate each node's stagger offset.
+Use the same `cluster_all_node_ids` list on every node so that peers agree on membership and stagger offsets.
 
 **Cluster Stagger:** With `cluster_stagger_seconds` set to 20 and 3 nodes, checks will be staggered:
 - Node 1 (`node-1`): Position 0 → 0s offset → Starts immediately

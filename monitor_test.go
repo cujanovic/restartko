@@ -375,3 +375,99 @@ func TestLocalProbeFailureDoesNotRestart(t *testing.T) {
 		t.Fatal("local socket failure treated as a confirmed outage")
 	}
 }
+
+func TestPrimaryRecoveryDuringGraceRecheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := testMonitor(t)
+		defer m.Stop()
+		m.config.PingIntervalSeconds = 30
+		m.config.Sites[2].VerificationOnly = false
+		primary, alternate := m.config.Sites[1], m.config.Sites[2]
+		sites := m.getVerificationSites()
+		// Hold the second check of the alternate while its primary loop
+		// gets a reply. The older failure must lose to this recovery.
+		checking, resume := make(chan struct{}), make(chan struct{})
+		calls := 0
+		m.ping = func(site Site, _ int) PingResult {
+			if site.Address == alternate.Address {
+				calls++
+				switch calls {
+				case 2:
+					close(checking)
+					<-resume
+				case 3:
+					return PingResult{Success: true}
+				}
+			}
+			return PingResult{PacketLoss: 100}
+		}
+		m.workers.Go(func() { m.checkSite(primary, sites) })
+		<-checking
+		m.checkSite(alternate, sites)
+		close(resume)
+		synctest.Wait()
+		if m.state.SiteStates[alternate.Address].IsDown || m.state.TotalRestarts != 0 || m.state.PendingRestart != nil {
+			t.Fatal("late failure overrode a successful primary probe")
+		}
+
+		// A subsequent failure can change status, but the recent success
+		// still rules out a restart for one monitoring interval.
+		m.probe(alternate, 1)
+		if !m.state.SiteStates[alternate.Address].IsDown || !m.healthyPrimary() {
+			t.Fatal("lost fresh proof of connectivity")
+		}
+		time.Sleep(30 * time.Second)
+		if m.healthyPrimary() {
+			t.Fatal("stale success still blocking restart")
+		}
+	})
+}
+
+func TestRecoveryDespiteConcurrentVerificationOrLocalError(t *testing.T) {
+	for _, address := range []string{"primary", "alternate"} {
+		t.Run(address, func(t *testing.T) {
+			m := testMonitor(t)
+			defer m.Stop()
+			m.config.VerificationSiteCount = 2
+			for range m.config.RestartMaxRetries {
+				RecordRestartAttempt(m.state, RestartRecord{
+					Timestamp: time.Now().Add(-time.Hour), DownSites: []string{"primary", "alternate", "backup"},
+				})
+			}
+			m.ping = func(site Site, _ int) PingResult {
+				if site.Address == "backup" {
+					return PingResult{Error: os.ErrPermission}
+				}
+				return PingResult{Success: site.Address == address}
+			}
+			if address == "primary" {
+				// A verification of another primary already owns the mutex.
+				m.restartCoordinator.verificationMu.Lock()
+				defer m.restartCoordinator.verificationMu.Unlock()
+			}
+			m.checkSite(m.config.Sites[1], m.getVerificationSites())
+			if m.state.ConsecutiveRestartFails != 0 {
+				t.Fatal("confirmed recovery did not release the retry limit")
+			}
+		})
+	}
+}
+
+func TestPreRestartSuccessCannotClearLaterFailure(t *testing.T) {
+	m := testMonitor(t)
+	defer m.Stop()
+	started, finish := make(chan struct{}), make(chan struct{})
+	m.ping = func(Site, int) PingResult {
+		close(started)
+		<-finish
+		return PingResult{Success: true}
+	}
+	done := make(chan PingResult, 1)
+	go func() { done <- m.probe(m.config.Sites[1], 1) }()
+	<-started
+	RecordRestartAttempt(m.state, RestartRecord{Timestamp: time.Now(), DownSites: []string{"primary", "alternate"}})
+	close(finish)
+	if result := <-done; !result.inconclusive() || m.state.ConsecutiveRestartFails != 1 || len(m.state.SiteStates) != 0 {
+		t.Fatal("late pre-restart reply changed the new outage")
+	}
+}

@@ -256,6 +256,15 @@ func (m *Monitor) probe(site Site, count int) PingResult {
 	if m.stopped() {
 		return PingResult{Error: context.Canceled}
 	}
+	// A verification and a regular check may probe the same site concurrently.
+	m.state.mu.RLock()
+	attempts := m.state.TotalRestarts
+	var successes uint64
+	if s := m.state.SiteStates[site.Address]; s != nil {
+		successes = s.successes
+	}
+	m.state.mu.RUnlock()
+
 	result := m.ping(site, count)
 	if result.inconclusive() {
 		if !m.stopped() {
@@ -263,7 +272,21 @@ func (m *Monitor) probe(site Site, count int) PingResult {
 		}
 		return result
 	}
-	UpdateSiteState(m.state, site, result, m.config.LogSuccessfulPings == nil || *m.config.LogSuccessfulPings)
+	m.state.mu.Lock()
+	s := m.state.SiteStates[site.Address]
+	// Never use a slow failure to undo an overlapping success, or a result
+	// from before a completed restart to change the new attempt's outcome.
+	if attempts != m.state.TotalRestarts || (!result.reachable() && s != nil && s.successes != successes) {
+		m.state.mu.Unlock()
+		return PingResult{Error: errSupersededProbe}
+	}
+	m.state.updateSiteStateLocked(site, result, m.config.LogSuccessfulPings == nil || *m.config.LogSuccessfulPings)
+	recovered := result.reachable() && m.checkRecoveryLocked(site)
+	m.state.mu.Unlock()
+	if recovered {
+		LogInfo("✅ Connectivity restored, canceling restart")
+		m.saveRestartState()
+	}
 	return result
 }
 
@@ -284,14 +307,7 @@ func (m *Monitor) checkSite(site Site, verificationSites []Site) {
 	LogDebug("Checking site: %s", getSiteDisplayName(site))
 
 	result := m.probe(site, m.config.PingCount)
-	if result.inconclusive() {
-		return
-	}
-	if result.reachable() {
-		if m.restartCoordinator.verificationMu.TryLock() {
-			m.checkRecovery(site.Address)
-			m.restartCoordinator.verificationMu.Unlock()
-		}
+	if result.inconclusive() || result.reachable() {
 		return
 	}
 
@@ -318,7 +334,10 @@ func (m *Monitor) checkSite(site Site, verificationSites []Site) {
 		return
 	}
 
-	if m.restartCoordinator.retryCancel != nil {
+	m.state.mu.RLock()
+	retryPending := m.restartCoordinator.retryCancel != nil
+	m.state.mu.RUnlock()
+	if retryPending {
 		return
 	}
 
@@ -330,11 +349,6 @@ func (m *Monitor) checkSite(site Site, verificationSites []Site) {
 		return
 	}
 	if !verifyResult.AllDown {
-		for _, other := range others[:verifyResult.SitesChecked] {
-			if !contains(verifyResult.DownSites, other.Address) {
-				m.checkRecovery(other.Address)
-			}
-		}
 		LogInfo("Other sites are reachable - issue is with %s specifically, not internet", getSiteDisplayName(site))
 		return
 	}
@@ -373,11 +387,7 @@ func (m *Monitor) stillDown(downSites []string, delay time.Duration) bool {
 		LogError("Connectivity verification failed: %v", result.Error)
 		return false
 	}
-	if !result.AllDown {
-		m.recovered()
-		return false
-	}
-	return !m.stopped()
+	return result.AllDown && !m.stopped()
 }
 
 func (m *Monitor) hasAffectedPrimary(affected []string) bool {
@@ -397,58 +407,37 @@ func (m *Monitor) healthyPrimary() bool {
 	cutoff := time.Now().Add(-time.Duration(m.config.PingIntervalSeconds) * time.Second)
 	for _, site := range m.config.Sites {
 		s := m.state.SiteStates[site.Address]
-		if !site.VerificationOnly && s != nil && !s.IsDown &&
-			!s.LastCheckTime.Before(m.state.ServiceStartTime) && s.LastCheckTime.After(cutoff) {
+		if !site.VerificationOnly && s != nil && !s.lastSuccess.Before(m.state.ServiceStartTime) && s.lastSuccess.After(cutoff) {
 			return true
 		}
 	}
 	return false
 }
 
-// A later outage should have a fresh retry budget. Only a recovery of an
-// affected site can end the previous outage. The caller holds verificationMu.
-func (m *Monitor) checkRecovery(address string) {
-	m.state.mu.RLock()
-	history := m.state.RestartHistory
-	recovered := false
-	if m.state.ConsecutiveRestartFails > 0 {
-		// Older records may only list verification targets, or the configured
-		// primaries may have changed since the outage.
-		var affected []string
-		if len(history) > 0 {
-			affected = history[len(history)-1].DownSites
-		}
-		recovered = contains(affected, address)
-		if !recovered && !m.hasAffectedPrimary(affected) {
-			for _, site := range m.config.Sites {
-				if site.Address == address && !site.VerificationOnly {
-					recovered = true
-					break
-				}
-			}
-		}
+// The caller holds state.mu. Process a recovery with the probe result even
+// when another worker holds verificationMu. Post-restart verification has
+// its own success threshold, so a single reply cannot reset a pending attempt.
+func (m *Monitor) checkRecoveryLocked(site Site) bool {
+	if m.state.ConsecutiveRestartFails == 0 || m.state.PendingRestart != nil {
+		return false
 	}
-	m.state.mu.RUnlock()
-	if recovered {
-		m.recovered()
+	// Older records may only list verification targets, or the configured
+	// primaries may have changed since the outage.
+	var affected []string
+	if history := m.state.RestartHistory; len(history) > 0 {
+		affected = history[len(history)-1].DownSites
 	}
-}
+	if !contains(affected, site.Address) && (site.VerificationOnly || m.hasAffectedPrimary(affected)) {
+		return false
+	}
 
-// The caller holds verificationMu. Cooldown still applies after recovery.
-func (m *Monitor) recovered() {
-	LogInfo("✅ Connectivity restored, canceling restart")
 	if cancel := m.restartCoordinator.retryCancel; cancel != nil {
 		close(cancel)
 		m.restartCoordinator.retryCancel = nil
 	}
-	m.state.mu.Lock()
-	wasFailing := m.state.ConsecutiveRestartFails > 0
 	m.state.ConsecutiveRestartFails = 0
 	m.state.NextRetryAt = time.Time{}
-	m.state.mu.Unlock()
-	if wasFailing {
-		m.saveRestartState()
-	}
+	return true
 }
 
 // handleConnectivityFailure handles a detected connectivity failure
@@ -664,12 +653,12 @@ func (m *Monitor) restoreRetry() {
 	}
 }
 
-// scheduleRetryIfNeeded runs under verificationMu, as do all changes to retryCancel.
+// Publish the timer under the same lock as its retry deadline and cancellation.
 func (m *Monitor) scheduleRetryIfNeeded(downSites []string) {
-	m.state.mu.RLock()
+	m.state.mu.Lock()
+	defer m.state.mu.Unlock()
 	consecutiveFails := m.state.ConsecutiveRestartFails
 	retryAt := m.state.NextRetryAt
-	m.state.mu.RUnlock()
 
 	if consecutiveFails >= m.config.RestartMaxRetries {
 		LogError("Maximum restart attempts reached (%d). Waiting for connectivity to recover.", m.config.RestartMaxRetries)
@@ -693,10 +682,13 @@ func (m *Monitor) scheduleRetryIfNeeded(downSites []string) {
 		}
 		m.restartCoordinator.verificationMu.Lock()
 		defer m.restartCoordinator.verificationMu.Unlock()
+		m.state.mu.Lock()
 		if m.restartCoordinator.retryCancel != cancel {
+			m.state.mu.Unlock()
 			return
 		}
 		m.restartCoordinator.retryCancel = nil
+		m.state.mu.Unlock()
 		if !m.isRestartInProgress() && m.stillDown(downSites, 0) {
 			m.handleConnectivityFailure(downSites)
 		}

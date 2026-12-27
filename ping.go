@@ -17,7 +17,11 @@ func (r PingResult) reachable() bool {
 	return r.Error == nil && r.Success && r.PacketLoss >= 0 && r.PacketLoss < 50
 }
 
-var errInvalidProbe = errors.New("invalid ping count or timeout")
+var (
+	errInvalidProbe    = errors.New("invalid ping count or timeout")
+	errIncompleteProbe = errors.New("incomplete ping batch")
+	errSupersededProbe = errors.New("probe superseded by a recovery or restart")
+)
 
 // The pinger's Timeout covers the entire batch. Allow the last packet the full
 // configured reply window even when count exceeds timeoutSeconds.
@@ -34,7 +38,8 @@ func (r PingResult) inconclusive() bool {
 	if r.Error == nil {
 		return false
 	}
-	for _, err := range []error{errInvalidProbe, context.Canceled, os.ErrPermission, syscall.EMFILE, syscall.ENFILE,
+	for _, err := range []error{errInvalidProbe, errIncompleteProbe, errSupersededProbe, errUnusableAddress,
+		context.Canceled, os.ErrPermission, syscall.EMFILE, syscall.ENFILE,
 		syscall.EAFNOSUPPORT, syscall.EPROTONOSUPPORT, syscall.EADDRNOTAVAIL, syscall.ENOBUFS} {
 		if errors.Is(r.Error, err) {
 			return true
@@ -104,27 +109,20 @@ func pingSiteContext(ctx context.Context, site Site, count, timeoutSeconds int, 
 		}
 	}
 
-	// Get statistics
-	stats := pinger.Statistics()
-	packetsRecv := stats.PacketsRecv
-	packetsSent := stats.PacketsSent
+	return pingBatchResult(pinger.Statistics(), count)
+}
 
-	// Calculate packet loss (use float to preserve precision before converting to int)
-	var packetLossPercent int
-	if packetsSent > 0 {
-		packetLossPercent = int(100 * float64(packetsSent-packetsRecv) / float64(packetsSent))
-	} else {
-		packetLossPercent = 100
+func pingBatchResult(stats *probing.Statistics, count int) PingResult {
+	// A send error after the first packet can be logged by pro-bing without
+	// being returned by RunWithContext. A partial batch cannot confirm loss.
+	sent, received := stats.PacketsSent, stats.PacketsRecv
+	if sent < 1 || sent != count || received < 0 || received > sent {
+		return PingResult{Error: fmt.Errorf("%w: sent %d of %d, received %d", errIncompleteProbe, sent, count, received)}
 	}
-
-	success := packetsRecv > 0
-	avgRttMs := float64(stats.AvgRtt) / float64(time.Millisecond)
-
 	return PingResult{
-		Success:    success,
-		Latency:    avgRttMs,
-		PacketLoss: packetLossPercent,
-		Error:      nil,
+		Success:    received > 0,
+		Latency:    float64(stats.AvgRtt) / float64(time.Millisecond),
+		PacketLoss: int(100 * float64(sent-received) / float64(sent)),
 	}
 }
 

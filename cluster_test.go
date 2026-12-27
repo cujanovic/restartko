@@ -161,6 +161,129 @@ func mockClusterPeer(t *testing.T, peer *ClusterManager) string {
 	return server.URL
 }
 
+func TestClusterRejectsRedirects(t *testing.T) {
+	var redirected atomic.Int32
+	other := testCluster("other")
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected.Add(1)
+		switch r.URL.Path {
+		case "/health":
+			other.handleHealth(w, r)
+		case "/lock/acquire":
+			other.handleLockAcquire(w, r)
+		case "/lock/release":
+			other.handleLockRelease(w, r)
+		}
+	}))
+	defer destination.Close()
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destination.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer peer.Close()
+	local := testCluster("local", peer.URL)
+	defer local.Stop()
+	if local.checkNodeHealth(peer.URL) {
+		t.Error("redirected health check succeeded")
+	}
+	if ok, _ := local.TryAcquireLock("test", nil); ok || local.isLockHeld() {
+		t.Error("redirected vote authorized a restart")
+	}
+	if err := local.releaseLockOnNode(t.Context(), peer.URL, time.Time{}); err == nil {
+		t.Error("redirected release succeeded")
+	}
+	if n := redirected.Load(); n != 0 {
+		t.Fatalf("sent %d requests to an unconfigured endpoint", n)
+	}
+}
+
+func TestClusterPeerMembership(t *testing.T) {
+	peer := testCluster("peer")
+	address := mockClusterPeer(t, peer)
+	local := testCluster("local", address)
+	defer local.Stop()
+	local.config.ClusterAllNodeIDs = []string{"local", "expected"}
+	if local.checkNodeHealth(address) {
+		t.Fatal("unlisted peer reported as healthy")
+	}
+	if ok, _ := local.TryAcquireLock("test", nil); ok || local.isLockHeld() || peer.isRestartActive() {
+		t.Fatal("vote from an unlisted peer was accepted or not rolled back")
+	}
+	for _, id := range []string{"local", "unknown", " "} {
+		for _, handler := range []http.HandlerFunc{local.handleLockAcquire, local.handleLockRelease} {
+			w := httptest.NewRecorder()
+			handler(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"node_id":"`+id+`"}`)))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("accepted invalid peer ID %q", id)
+			}
+		}
+	}
+	local.config.ClusterAllNodeIDs = []string{"local", "peer"}
+	if !local.checkNodeHealth(address) {
+		t.Fatal("listed peer reported as unhealthy")
+	}
+	if ok, err := local.TryAcquireLock("test", nil); !ok || err != nil {
+		t.Fatalf("listed peer vote rejected: %v", err)
+	}
+}
+
+func TestClusterRequiresReleaseConfirmation(t *testing.T) {
+	local := testCluster("local")
+	defer local.Stop()
+	for _, body := range []string{`<html>login</html>`, `{"success":false}`, `{}`} {
+		peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(body))
+		}))
+		err := local.releaseLockOnNode(t.Context(), peer.URL, time.Time{})
+		peer.Close()
+		if err == nil {
+			t.Errorf("accepted invalid release reply %q", body)
+		}
+	}
+}
+
+func TestClusterStopReleasesPeersConcurrently(t *testing.T) {
+	// Each peer waits for the other to receive its release before replying.
+	var received atomic.Int32
+	both := make(chan struct{})
+	serve := func(peer *ClusterManager) string {
+		peer.config.RestartCooldownMinutes = 2
+		mux := http.NewServeMux()
+		mux.HandleFunc("/lock/acquire", peer.handleLockAcquire)
+		mux.HandleFunc("/lock/release", func(w http.ResponseWriter, r *http.Request) {
+			if received.Add(1) == 2 {
+				close(both)
+			}
+			select {
+			case <-both:
+			case <-time.After(2 * time.Second):
+				t.Error("one peer's release blocked the other")
+			}
+			peer.handleLockRelease(w, r)
+		})
+		server := httptest.NewServer(mux)
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	a, b := testCluster("a"), testCluster("b")
+	owner := testCluster("owner", serve(a), serve(b))
+	owner.config.RestartCooldownMinutes = 2
+	if ok, err := owner.TryAcquireLock("test", nil); !ok || err != nil {
+		t.Fatalf("lock failed: %v", err)
+	}
+	RecordRestartAttempt(owner.state, RestartRecord{Timestamp: time.Now(), Success: true, VerificationOK: true})
+	if err := owner.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range []*ClusterManager{a, b} {
+		peer.state.mu.RLock()
+		released := peer.state.ClusterLock == nil && time.Now().Before(peer.state.PeerCooldownUntil)
+		peer.state.mu.RUnlock()
+		if !released {
+			t.Errorf("shutdown failed to release %s with cooldown", peer.config.NodeID)
+		}
+	}
+}
+
 func TestClusterQuorum(t *testing.T) {
 	unhealthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
 	defer unhealthy.Close()

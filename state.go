@@ -78,7 +78,12 @@ func saveStateLocked(state *ServiceState, path string) error {
 		return fmt.Errorf("failed to marshal state: %w", err)
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	// Keep symlink/.. components intact so the rename stays on the same filesystem.
+	dir, name := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	tmp, err := os.CreateTemp(dir, name+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("failed to create temp state file: %w", err)
 	}
@@ -253,7 +258,10 @@ func RecordEvent(state *ServiceState, event EventRecord) {
 func UpdateSiteState(state *ServiceState, site Site, pingResult PingResult, logSuccessfulPings bool) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	state.updateSiteStateLocked(site, pingResult, logSuccessfulPings)
+}
 
+func (state *ServiceState) updateSiteStateLocked(site Site, pingResult PingResult, logSuccessfulPings bool) {
 	if state.SiteStates == nil {
 		state.SiteStates = make(map[string]*SiteState)
 	}
@@ -270,6 +278,8 @@ func UpdateSiteState(state *ServiceState, site Site, pingResult PingResult, logS
 	siteState.LastCheckTime = now
 
 	if pingResult.reachable() {
+		siteState.lastSuccess = now
+		siteState.successes++
 		// Log successful pings only if enabled in config
 		if logSuccessfulPings {
 			if pingResult.Latency > 0 {
